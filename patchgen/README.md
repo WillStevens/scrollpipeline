@@ -15,6 +15,9 @@ Requires CUDA (`nvcc`), Microsoft Visual C++ and blosc2.
 
 `nmake patchgen_cpu.exe` builds a very slow version that needs no GPU, for testing only.
 
+Note that this uses a bespoke ZARR reader in zarr_1.cpp and zarr_1.h produced from a code generator.
+A separate subfolder of this repo will contain details about how to generate these files for a given scroll.
+
 ## Usage
 
 ```
