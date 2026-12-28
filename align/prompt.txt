@@ -1,0 +1,33 @@
+INITIAL PROMPT:
+
+A patch is a representation of a surface in a 3D volume. A patch is represented as a .bin file, which is a list of:
+
+#pragma pack(push, 1)
+typedef struct {
+    float ux, uy, vx, vy, vz;
+} gridPointStruct;
+#pragma pack(pop)
+
+Where ux,uy are the 2D coords on the surface of the patch and vx.vy.vz are the 3D volume coordinates.
+
+Given two patches A dna B that overlap in 3D space, I want to work out the transform that aligns the 2D coordinate system of B with that of A. It will be a translation and rotation. It can be represented as a 6-value affince transformation a,b,c,d,e,f using the normal convention for this.
+
+I want you to write a C++ program to do this. It will read in 2 .bin files representing A and B.
+It also inputs a closeness threshhold - at least some of the points on the surfaces have to be within this distance of each other in 3D space to count as overlapping.
+As well as outputting the affince transformation, it will give some metric for how good the alignment is: perfect alignment = 1, non-alignment is 0. Decide what the best metric is.
+
+NEXT PROMPT:
+
+That's great. Now I want you to modify so that rather than getting two single patches as parameters, it is given the name of a single directory containing files named patch_<N>.bin, where N is a patch number. It checks all pairs of patches N,M for alignment and outputs a CSV file with rows: M,N,<alignment score>,a,b,c,d,e,f. Note that M and N are deliberately the opposite way round in the CSV file - this is for compatibility with existing tools. The directory might contain a million patches, so it needs to be efficient.
+
+NEXT PROMPT:
+
+Could you add an extra column to the output called flipped? This indicates whether M and only align with N if M is flipped?
+
+NEXT PROMPT:
+
+That's great. Here is some output I get. You can see that there are quite a few flips, which is fine. What I want to work out now is which patches do I need to flip to reduce the total number of flips in this file - there will be whole domains of flipped patches which, if all flipped at once, will reduce the number of flips. Write a program to calculate this, and output a new file with the new relations in (since flipping will change the affine transform too)
+
+NEXT PROMPT:
+
+That’s great. Can you change the patch alignment program so that it outputs the overlap area next to the score? Then add the unflipping code as part of the patch alignment program (I.e. it runs after alignment) , and also write all of the patches to a separate folder, flipping those that need to be flipped? So I end up with a folder of patches and a rel.csv (with overlap) that corresponds to that folder.
