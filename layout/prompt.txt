@@ -36,3 +36,10 @@ Output:
 Another thing that should be taken into account: there is a separate CSV file that contains <patch number>,vx,vy,vz. Where vx,vy,vz are 3D volume coordinates of the centre of each patch.
 The patches come from a 3D volume, where they represent surfaces. It is impossible for a patch to be closer together in 2D space than it is in 3D spaces, so this should be taken account of when working out the positions.
 The program needs to minimise the stress and also make sure these impossible placings don't occur.
+
+NEXT PROMPT:
+
+I tried it on a small collection of about 7000 patches and it worked fine, with good results. On a larger collection I get this initial output, and then the stress increases. What could I do to address this: /patchVolCoords.csv patchPositions_test_patch_layout3.txt
+Patches: 27698   alignments: 59624   with 3D centres: 27698
+Unconstrained relaxation: stress 345208 after 200 LM iterations
+Initial layout: 90636116 pair(s) closer in 2D than in 3D (worst by 7354.67)
