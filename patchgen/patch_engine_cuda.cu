@@ -36,7 +36,7 @@ template <class F> __global__ void __launch_bounds__(128) RunVfKernel(F f)
 
 struct Backend
 {
-	static constexpr int MAX_POOL_BRICKS = 262144;  // 1GB if packed, but see PatchEngine::Impl::Allocate
+	static constexpr int MAX_POOL_BRICKS = 1048576; // 4GB, but see PatchEngine::Impl::Allocate
 
 	cudaStream_t stream = nullptr;
 	cudaEvent_t events[2] = { nullptr, nullptr };

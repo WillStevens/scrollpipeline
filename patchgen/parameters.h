@@ -1,28 +1,28 @@
 /* Parameters shared by several programs */
-#define OUTPUT_DIR "c:/vesuvius/output/PHerc1667_win_v2"
+#define OUTPUT_DIR "c:/vesuvius/output/PHerc0490B_pg"
 #define VOL_OFFSET_X 0
 #define VOL_OFFSET_Y 0
 #define VOL_OFFSET_Z 0
-#define VOL_SIZE_X 3440
-#define VOL_SIZE_Y 3340
-#define VOL_SIZE_Z 11174
+#define VOL_SIZE_X 8343
+#define VOL_SIZE_Y 8343
+#define VOL_SIZE_Z 10648
 #define QUADMESH_SIZE 4
-#define VOXEL_SIZE 7.91
+#define VOXEL_SIZE 8.64
 #define RANDOM_SEED 124
-#define VOLUME_ZARR "c:/vesuvius/scroll_data/zarrs/PHerc1667/volume/2"
-#define SURFACE_ZARR "c:/vesuvius/scroll_data/zarrs/PHerc1667/surface/0"
+#define VOLUME_ZARR "c:/vesuvius/scroll_data/zarrs/PHerc0490B/volume/2"
+#define SURFACE_ZARR "c:/vesuvius/wsm-zarr-dilated"
 /* The initial seed point */
-#define SEED_X 1798
-#define SEED_Y 1161
-#define SEED_Z 5120
-#define SEED_AXIS1_X 1
+#define SEED_X 4469
+#define SEED_Y 4008
+#define SEED_Z 7000
+#define SEED_AXIS1_X 1.0
 #define SEED_AXIS1_Y 0
 #define SEED_AXIS1_Z 0
 #define SEED_AXIS2_X 0
 #define SEED_AXIS2_Y 0
 #define SEED_AXIS2_Z 1
 /* Parameters used by the patch growing program */
-#define MIN_PATCH_ITERS 45
+#define MIN_PATCH_ITERS 40
 #define MAX_GROWTH_STEPS 125
 #define SPRING_FORCE_CONSTANT 0.05
 #define BEND_FORCE_CONSTANT 0.025
@@ -47,27 +47,25 @@
 /* The number of point-pair samples that will be take per-patch when looking for transformations */
 #define NUM_POINT_SAMPLES 1000
 /* The min length line that will be used when looking for transformations */
-#define MIN_LINE_LENGTH 50
+#define MIN_LINE_LENGTH 25
 /* The maximum difference in line length tolerated when looking for transformations */
 #define MAX_LINE_DIFF 0.01
 /* Minimum number of transforms that must be found for transform and variance to be output */
-#define MIN_TRANSFORMS 25
+#define MIN_TRANSFORMS 20
 /* Minimum number of matches that must be found for transform and variance to be output */
-#define ALIGN_MIN_MATCHES 25
+#define ALIGN_MIN_MATCHES 20
 /* Max volume distance allowed for overlapping x,y points */
 #define BP_MAX_XYZ_DISTANCE 10
 /* How many quadmesh steps to take when scoring a surface (e.g. SCOREPLACEMENT_SCALE = 10 and QUADMESH_SIZE = 4 means 40 voxel spaces per step) */
 #define SCOREPLACEMENT_SCALE 5
-/* Weight given to score returned by PatchSpringSimulaiton (total partch movement). If changing SCOREPLACEMENT_SCALE by a factor N, then STRETCH_SCORE_FACTOR should be divided by a factor N^2 to keep it in-sync (e.g. 5,0.5 and 10,0.125 are typically used */
-#define STRETCH_SCORE_FACTOR 0.5
-/* When mutating anneal state, should neighbours of a patch be included in the addition operation? 0 = no, 1 = yes (faster, use early in annealing) */
+/* Weight given to score returned by PatchSpringSimulaiton (total partch movement). If changing SCOREPLACEMENT_SCALE by a factor N, then STRETCH_SCORE_FACTOR should be divided by a factor N^2 to keep it in-sync. Values tried for both have been 5,1 and 10,0.25 */
+#define STRETCH_SCORE_FACTOR 1
+/* exponential decay applied each iteration */
 #define INC_NEIGHBOURS 0
-/* Don't penalise patch movement below this threshhold - patches need to be able to even out small discrepancies in position. What we want to avoid is cross-winding stretching. */
+/* added per appearance in patchesInvolved */
 #define ALLOWED_STRETCH 50
 /* At the time of writing this (2026-10-28) it is beleived that the current implementation of patch heat doesn't help. Patches that manifest inconsistencies are more likely to be symptoms of a problem than the causes, so giving them extra weight prevents the causes from being visited by MutateState */
-/* exponential decay applied each iteration */
 #define HEAT_DECAY 0.85
-/* added per appearance in patchesInvolved */
 #define HEAT_INCREMENT 1.0
 /* floor weight so cold/unseen patches still get proposed */
 #define EXPLORATION_EPSILON 0.2

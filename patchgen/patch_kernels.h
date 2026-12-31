@@ -69,7 +69,6 @@ struct Dev
 
 	int *page;                      // brick table, NUM_PAGES
 	unsigned char *pool;            // bricks
-	int brickBytes;                 // PACKED_BRICK_BYTES or BRICK_VOXELS
 
 	Miss *queue;
 	unsigned int queueMask;
@@ -133,8 +132,7 @@ KFN int FindBrick(const Dev &d, int bx, int by, int bz)
 // Value of voxel o of a brick
 KFN unsigned char GetVoxel(const Dev &d, int brick, int o)
 {
-	const unsigned char *data = d.pool + (size_t)brick * d.brickBytes;
-	if (d.brickBytes == BRICK_VOXELS) return data[o];
+	const unsigned char *data = d.pool + (size_t)brick * BRICK_BYTES;
 	return ((data[o >> 3] >> (o & 7)) & 1) ? 255 : 0;
 }
 
@@ -478,7 +476,6 @@ struct ControlGrow
 			s.newMiss = 0;
 			s.totAdded += s.nNew;
 			s.points += s.nNew;
-			s.lastBirth = s.growth + 2;
 			if (s.totAdded < 10 && s.growth == 10)
 				s.state = SLOT_DONE;             // too few points added
 			else
@@ -516,7 +513,7 @@ struct ResolveMisses
 	{
 		Miss m;
 		if (t >= 8 || !Get(b, m)) return;
-		const int x = m.x - 4 + VOL_OFFSET_X, y = m.y - 4 + VOL_OFFSET_Y, z = m.z - 4 + VOL_OFFSET_Z;
+		const int x = m.x - 4, y = m.y - 4, z = m.z - 4;
 		const int bx = (t & 1) ? (x + 8) >> 5 : x >> 5;
 		const int by = (t & 2) ? (y + 8) >> 5 : y >> 5;
 		const int bz = (t & 4) ? (z + 8) >> 5 : z >> 5;
@@ -536,7 +533,7 @@ struct ResolveMisses
 	{
 		Miss m;
 		if (!Get(b, m) || !Ready(sh)) return;
-		const int x0 = m.x - 4 + VOL_OFFSET_X, y0 = m.y - 4 + VOL_OFFSET_Y, z0 = m.z - 4 + VOL_OFFSET_Z;
+		const int x0 = m.x - 4, y0 = m.y - 4, z0 = m.z - 4;
 		for (int i = t; i < VFC_BLK3; i += VF_THREADS)
 		{
 			const int x = x0 + i % 9, y = y0 + (i / 9) % 9, z = z0 + i / 81;
@@ -629,7 +626,7 @@ struct StartSlots
 		}
 		s.pending = s.newMiss;
 		s.newMiss = 0;
-		s.j = s.growth = s.totAdded = s.nCand = s.nNew = s.stress = s.fault = s.attempt = s.lastBirth = 0;
+		s.j = s.growth = s.totAdded = s.nCand = s.nNew = s.stress = s.fault = s.attempt = 0;
 		s.maxBits = 0;
 		s.ticks = 0;
 		s.points = 5;
@@ -655,7 +652,7 @@ struct UpdatePages
 };
 
 // Copy bricks from the upload buffer to their places in the pool. 16 bytes per thread, so that a block
-// handles 4096 bytes: 1 block per packed brick, otherwise 8.
+// handles one brick.
 struct PlaceBricks
 {
 	Dev d;
@@ -663,12 +660,9 @@ struct PlaceBricks
 	const int *dest;
 	KFN void operator()(int b, int t) const
 	{
-		const int blocks = d.brickBytes / (TILE_THREADS * 16);
-		const int brick = b / blocks, o = (b % blocks) * TILE_THREADS + t;
-		reinterpret_cast<Vec4f *>(d.pool + (size_t)dest[brick] * d.brickBytes)[o] =
-			upload[(size_t)brick * (d.brickBytes / 16) + o];
+		reinterpret_cast<Vec4f *>(d.pool + (size_t)dest[b] * BRICK_BYTES)[t] = upload[(size_t)b * TILE_THREADS + t];
 	}
 };
-static_assert(TILE_THREADS * 16 == PACKED_BRICK_BYTES, "PlaceBricks layout");
+static_assert(TILE_THREADS * 16 == BRICK_BYTES, "PlaceBricks layout");
 
 } // namespace pe

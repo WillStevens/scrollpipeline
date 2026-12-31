@@ -1,14 +1,11 @@
 #pragma once
 
-// Core of VectorFieldCalculator::GetSmoothedVectorFieldInt8, written so that the same code
-// runs on the GPU (patch_generator_cuda.cu) and on the host (tests / reference).
+// Calculation of the smoothed vector field at one voxel, written so that the same code runs on the
+// GPU and on the host. Used by ResolveMisses in patch_kernels.h.
 //
 // Input is the 9x9x9 block of surface-volume voxels centred on the query point, stored
 // as blk[(z*9 + y)*9 + x] with the query point at block coordinate (4,4,4). The smoothing
 // window (+-2) and the vector-field radius (VF_RAD = 2) together need exactly this block.
-//
-// Valid only for query points whose whole block is inside the volume (no reflection at the
-// volume edge); the caller falls back to the original CPU code otherwise.
 //
 // All float operations are done in the same order as the original so that the results are
 // bit-identical (build with -fmad=false for nvcc, -ffp-contract=off for gcc).
@@ -25,8 +22,10 @@
 #define VFC_WIN    5       // 2*SMOOTH_WINDOW+1
 #define VFC_NWIN   125
 
-// Equivalent of VectorFieldCalculator::GetVectorField for the voxel at block coords (cx,cy,cz).
-// sorted = VectorFieldCalculator::sortedDistances flattened ([124][7]).
+// Unsmoothed vector field of the voxel at block coords (cx,cy,cz): the average direction to the nearest
+// voxels that are different. If we're in a surface voxel, it points away from the edge of the surface;
+// if not, it points towards the surface.
+// sorted = result of MakeSortedDistances, flattened ([124][7]).
 VF_HD inline void VfVoxel(const unsigned char *blk, int cx, int cy, int cz, const float *sorted, float out[3])
 {
 	const unsigned char found = blk[(cz * VFC_BLK + cy) * VFC_BLK + cx];
@@ -91,7 +90,7 @@ VF_HD inline void VfSmooth(const float *vfs, const float *kern, float out[3])
 	out[0] = vx * 127.0f; out[1] = vy * 127.0f; out[2] = vz * 127.0f;
 }
 
-// Whole computation on one thread (host reference; the GPU kernel spreads the voxels over threads).
+// Whole computation on one thread (for reference; the GPU kernel spreads the voxels over threads).
 VF_HD inline void VfSmoothedBlock(const unsigned char *blk, const float *sorted, const float *kern, float out[3])
 {
 	float vfs[VFC_NWIN * 3];

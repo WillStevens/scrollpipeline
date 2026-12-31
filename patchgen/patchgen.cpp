@@ -1,38 +1,35 @@
-// patchgen - standalone patch generator, extracted from the g and r commands of simpaper10.cpp
+// patchgen - grows patches from random points of a surface prediction until all of it has been visited
 //
-//   patchgen g [numPatches] [slots] [spacing]   start from the seed point in parameters.h (output folder must be unused)
-//   patchgen r [numPatches] [slots] [spacing]   continue from the patches, surface and boundary already in the output folder
+//   patchgen g [numPatches] [slots] [distance] [spacing] [memory]   start a new run (output folder must be unused)
+//   patchgen r [numPatches] [slots] [distance] [spacing] [memory]   continue the run in the output folder
 //
-// slots is the maximum number of patches that grow at the same time, and spacing how far apart their seeds must be.
+// See Usage() for the parameters, and README.md for a description.
 //
-// Every patch that reaches MIN_PATCH_ITERS growth steps is kept, in the orientation it was generated.
-// There is no alignment here: a later stage has to deal with flipped and bad patches.
+// If the surface doesn't fit into memory, the volume is divided into sections along z, which are done one after
+// the other (see surface_volume.h).
 //
-// Everything happens at the same time:
-//   main thread     drives the GPU, which grows all patches together (patch_engine.h). A patch that has
-//                   finished is replaced immediately, without waiting for the others
-//   bookkeeper      adds finished patches to surface.bp and boundary.bp, and picks new seeds. All BigPatch
-//                   work is done by this one thread, because it isn't thread-safe
-//   writer          saves patches
-//   background save writes the changes to surface.bp and boundary.bp to disk
-//   loader threads  read the surface zarr (volume_cache.h)
+// Within a section, everything happens at the same time:
+//   main thread   drives the GPU, which grows all patches together (patch_engine.h). A patch that has
+//                 finished is replaced immediately, without waiting for the others
+//   seeders       pick random surface voxels that haven't been visited, and work out how to orient them
+//   workers       save finished patches, and mark the surface near them as visited (surface_volume.h)
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <climits>
 #include <cmath>
 #include <condition_variable>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <exception>
 #include <filesystem>
-#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <random>
-#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -43,47 +40,58 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <io.h>
+#else
+#include <unistd.h>
 #endif
 
 #include "parameters.h"
 
-#include "bigpatch.h"
-#include "erasepoints.h"
 #include "patch_engine.h"
-#include "volume_cache.h"
+#include "patch_point.h"
+#include "surface_volume.h"
 
-// Number of patches that grow at the same time, unless given on the command line. More slots use the GPU
-// better, as long as there are enough seeds that are far enough apart. If there isn't enough
+// Number of patches that grow at the same time, unless given on the command line. If there isn't enough
 // GPU memory for the voxels around them, the number of slots that are used is reduced automatically.
-#define DEFAULT_SLOTS 64
+#define DEFAULT_SLOTS 256
+
+// Surface voxels this close to a patch are visited, unless given on the command line
+#define DEFAULT_DISTANCE 3
+
+// Seeds of patches that grow at the same time must be at least this far apart, unless given on the command
+// line. This is to avoid growing several patches over the same area before it has been marked as visited.
+#define DEFAULT_SPACING 500
 
 // Relaxation iterations per round. After each round the CPU replaces finished patches and sends voxels.
 #define TICKS_PER_ROUND 32
 
-// Seeds of patches that grow at the same time must be at least this far apart, unless given on the command
-// line. Patches can't overlap if this is 600 or more. With less, more of them can grow at the same time,
-// but those that are neighbours may cover some of the same surface.
-#define DEFAULT_SPACING 600
+// What isn't used for seeds any more when a patch is rejected:
+// - everything this close to its seed
+#define TRIED_DISTANCE 10
+// - the part of the patch around its seed, up to this fraction of the way to its edge. The rest can still be
+//   used, because a patch that starts there may turn out better.
+#define TRIED_FRACTION 0.5f
 
-// Maximum number of points of surface.bp kept in memory. Each point costs roughly 24-48 bytes, so
-// 150M points is about 4-7GB. Lower it to save memory: the excess is kept on disk and re-read when needed.
-#define SURFACE_CACHE_MAX_POINTS ((size_t)150000000)
+// A voxel isn't used as a seed if more than this fraction of the surface within this distance of it has been
+// visited. Otherwise, a whole patch would be grown for every sliver that is left over next to other patches,
+// and most of the time would be spent on the last few percent. Use a fraction of 1 to visit absolutely everything.
+#define SURROUNDINGS_DISTANCE 8
+#define MAX_VISITED_FRACTION 0.6f
 
-// Memory for the surface zarr. Voxels are kept as 1 bit each, so this is enough for thousands of chunks.
-#define VOLUME_CACHE_BYTES ((size_t)4*1024*1024*1024)
-
-// Start saving surface.bp and boundary.bp this often, in the background, provided that the previous save has
-// finished. After a crash, r continues from the last save that was completed.
-#ifndef SAVE_INTERVAL_SECONDS
-#define SAVE_INTERVAL_SECONDS 20
-#endif
-
-// Bookkeeping waits if this many patches are queued for writing, so that a slow disk can't use up memory
-#define MAX_QUEUED_PATCHES 64
+// How much is skipped where there is nothing but surface all around a voxel, so that it can't be oriented
+#define SOLID_DISTANCE 4
 
 #define PATCHES_DIR  OUTPUT_DIR "/patches"
-#define SURFACE_DIR  OUTPUT_DIR "/surface.bp"
-#define BOUNDARY_DIR OUTPUT_DIR "/boundary.bp"
+#define VISITED_ZARR OUTPUT_DIR "/visited.zarr"
+// Messages from zarr_1.cpp
+#define ZARR_LOG_FILE OUTPUT_DIR "/zarr_messages.txt"
+// If there is more than one section, don't use fewer patches than this for a section, so that a short run doesn't
+// have to load the whole volume
+#define MIN_SECTION_PATCHES 20000
+
+// Contains a patch number N and a layer L (see surface_volume.h). All patches before N are included in the visited
+// zarr. The next run starts at layer L.
+#define VISITED_COUNT_FILE OUTPUT_DIR "/visited_patches.txt"
 
 namespace fs = std::filesystem;
 
@@ -105,18 +113,24 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS *p)
 }
 #endif
 
+// Set by Ctrl-C: no more patches are started, those that are growing are finished, and everything is saved
+static std::atomic<bool> interrupted(false);
+static void Interrupt(int)
+{
+	interrupted = true;
+	std::signal(SIGINT,SIG_DFL);   // a second Ctrl-C stops the program immediately
+}
+
 // ---------------------------------------------------------------------------------------------
-// Saving patches
+// Patch files
 // ---------------------------------------------------------------------------------------------
 
-// Writes the same file as Patch::Write, but detects write errors (e.g. disk full), and writes to a
-// temporary name first so that a crash can't leave a partly written patch_N.bin behind.
-static bool WritePatchFile(const Patch &patch, int patchNum, std::string &error)
+// Writes to a temporary name first, so that a crash can't leave a partly written patch_N.bin behind
+static bool WritePatchFile(const std::vector<patchPoint> &points, int patchNum, std::string &error)
 {
 	const std::string name = std::string(PATCHES_DIR) + "/patch_" + std::to_string(patchNum) + ".bin";
 	const std::string tmpName = name + ".tmp";
 
-	const std::vector<patchPoint> &points = patch.Points();   // in grid order, as Patch::Write
 	std::vector<gridPointStruct> out(points.size());
 	for(size_t i = 0; i<points.size(); i++)
 	{
@@ -153,599 +167,440 @@ static bool WritePatchFile(const Patch &patch, int patchNum, std::string &error)
 	return true;
 }
 
-// Background thread that writes patches to disk and then frees them.
-class PatchWriter
+static bool ReadPatchFile(int patchNum, std::vector<patchPoint> &points)
 {
-	public:
-		PatchWriter() : stopping(false), failed(false), added(0), written(0), worker(&PatchWriter::Run,this) {}
+	points.clear();
+	FILE *fi = fopen((std::string(PATCHES_DIR)+"/patch_"+std::to_string(patchNum)+".bin").c_str(),"rb");
+	if (!fi)
+		return false;
+	gridPointStruct p;
+	while(fread(&p,sizeof(p),1,fi)==1)
+		if (std::fabs(p.x)<SHEET_SIZE/2 && std::fabs(p.y)<SHEET_SIZE/2)
+			points.push_back(patchPoint(p.x,p.y,p.px,p.py,p.pz));
+	fclose(fi);
+	return true;
+}
 
-		~PatchWriter()
-		{
-			{
-				std::lock_guard<std::mutex> lock(m);
-				stopping = true;
-			}
-			workReady.notify_all();
-			worker.join();
-		}
-
-		PatchWriter(const PatchWriter &) = delete;
-		PatchWriter &operator=(const PatchWriter &) = delete;
-
-		// Hand over a patch. Waits if the queue is full. Returns false if writing has failed.
-		bool Add(Patch &&patch, int patchNum)
-		{
-			std::unique_lock<std::mutex> lock(m);
-			workDone.wait(lock,[this]{ return failed || queue.size() < MAX_QUEUED_PATCHES; });
-			if (failed) return false;
-			queue.emplace_back(patchNum,std::move(patch));
-			added++;
-			workReady.notify_one();
-			return true;
-		}
-
-		// Number of patches handed over so far
-		int NumAdded(void)
-		{
-			std::lock_guard<std::mutex> lock(m);
-			return added;
-		}
-
-		// Wait until this many patches are on disk. Returns false if writing has failed.
-		bool WaitUntilWritten(int count)
-		{
-			std::unique_lock<std::mutex> lock(m);
-			workDone.wait(lock,[&]{ return failed || written>=count; });
-			return written>=count;
-		}
-
-	private:
-		void Run(void)
-		{
-			std::unique_lock<std::mutex> lock(m);
-			while(true)
-			{
-				workReady.wait(lock,[this]{ return stopping || !queue.empty(); });
-				if (failed || queue.empty())
-					return;   // stopping, and nothing more to write
-
-				std::string error;
-				bool ok;
-				{
-					std::pair<int,Patch> item = std::move(queue.front());
-					queue.pop_front();
-					lock.unlock();
-					ok = WritePatchFile(item.second,item.first,error);
-				}   // the patch is freed here
-				lock.lock();
-
-				if (ok)
-					written++;
-				else
-				{
-					fprintf(stderr,"ERROR saving patch: %s\n",error.c_str());
-					failed = true;
-				}
-				workDone.notify_all();
-				if (failed)
-					return;
-			}
-		}
-
-		std::mutex m;
-		std::condition_variable workReady,workDone;
-		std::deque<std::pair<int,Patch>> queue;
-		bool stopping,failed;
-		int added,written;
-		std::thread worker;   // must be last, so that everything above exists before the thread starts
-};
-
-// ---------------------------------------------------------------------------------------------
-// Output folder
-// ---------------------------------------------------------------------------------------------
-
-// Highest N for which patches/patch_N.bin exists, or -1 if there are none. Doesn't open any files.
-static int HighestPatchNumber(void)
+// Numbers of all patches patches/patch_N.bin, in order. Doesn't open any files.
+static std::vector<int> PatchNumbers(void)
 {
-	int highest = -1;
+	std::vector<int> numbers;
 	std::error_code ec;
 
 	for(fs::directory_iterator it(PATCHES_DIR,ec), end; !ec && it != end; it.increment(ec))
 	{
 		const std::string file = it->path().filename().string();
 		int n = -1;
-		if (sscanf(file.c_str(),"patch_%d.bin",&n)==1 && n>highest && file=="patch_"+std::to_string(n)+".bin")
-			highest = n;
+		if (sscanf(file.c_str(),"patch_%d.bin",&n)==1 && n>=0 && file=="patch_"+std::to_string(n)+".bin")
+			numbers.push_back(n);
 	}
 
-	return highest;
-}
-
-static bool ContainsFiles(const std::string &dir)
-{
-	std::error_code ec;
-	for(fs::directory_iterator it(dir,ec), end; !ec && it != end; it.increment(ec))
-	{
-		std::error_code ec2;
-		if (it->is_regular_file(ec2))
-			return true;
-	}
-	return false;
-}
-
-static bool CreateOutputFolders(void)
-{
-	for(const char *dir : {PATCHES_DIR, SURFACE_DIR "/surface", BOUNDARY_DIR "/surface"})
-	{
-		std::error_code ec;
-		fs::create_directories(dir,ec);
-		if (!fs::is_directory(dir))
-		{
-			fprintf(stderr,"ERROR: unable to create folder %s: %s\n",dir,ec.message().c_str());
-			return false;
-		}
-	}
-	return true;
+	std::sort(numbers.begin(),numbers.end());
+	return numbers;
 }
 
 // ---------------------------------------------------------------------------------------------
-// Communication between the main thread and the bookkeeper
+// What the threads share
 // ---------------------------------------------------------------------------------------------
 
 struct Seed
 {
 	int patchNum;
-	float x[9];     // position, and the directions of the two axes
+	float x[9];     // position, and the directions of the mesh's y and x axes
 };
 
 struct GrownPatch
 {
 	int patchNum;
 	int steps;                        // number of growth steps
-	std::vector<patchPoint> points;
-	std::vector<patchPoint> boundary; // points added by the last growth step, where they were added
+	std::vector<patchPoint> points;   // in order of x, then y
 };
 
-struct Exchange
+struct Shared
 {
 	std::mutex m;
-	std::condition_variable seedReady,patchReady;
-	std::deque<Seed> seeds;           // bookkeeper -> main thread
-	std::deque<GrownPatch> grown;     // main thread -> bookkeeper
-	bool noMoreSeeds = false;         // set by the bookkeeper when it has finished
-	bool stop = false;                // set by the main thread if there was an error
+	std::condition_variable seedReady,patchReady,patchDone;
+	std::deque<Seed> seeds;           // seeder -> main thread
+	std::deque<GrownPatch> grown;     // main thread -> workers
+	std::map<int,Seed> growing;       // every patch that hasn't been dealt with completely yet
+	bool noMoreSeeds = false;         // set by the seeder when it has finished
+	bool allGrown = false;            // set by the main thread when it has finished
+	std::atomic<bool> error{false};   // stop as soon as possible
+
+	std::atomic<int> kept{0},rejected{0};
+	int nextPatch = 0;
+
+	void Stop(void)
+	{
+		error = true;
+		std::lock_guard<std::mutex> lock(m);
+		seedReady.notify_all();
+		patchReady.notify_all();
+		patchDone.notify_all();
+	}
 };
 
 // ---------------------------------------------------------------------------------------------
-// Bookkeeper
+// Seeds
 // ---------------------------------------------------------------------------------------------
 
-// Which cells of 64x64x64 voxels (the chunks of a BigPatch) are entirely too close to a patch that is growing
-class BlockedCells
+class Seeder
 {
 	public:
-		explicit BlockedCells(float spacing_) : spacing(spacing_), count((size_t)NX*NY*NZ,0) {}
+		Seeder(Shared &shared_, SurfaceVolume &volume_, int numPatches_, size_t maxGrowing_, float spacing_, const Ball &near_) :
+			shared(shared_), volume(volume_), numPatches(numPatches_), maxGrowing(maxGrowing_), spacing(spacing_), nearSeed(near_),
+			solid(SOLID_DISTANCE), surroundings(SURROUNDINGS_DISTANCE), firstPatch(shared_.nextPatch) {}
 
-		void Add(const float *x)    { Change(x,1); }
-		void Remove(const float *x) { Change(x,-1); }
-		bool IsBlocked(const chunkIndex &ci) const
+		// Numbers of voxels that weren't used, because
+		std::atomic<int> mostlyVisited{0};     // it wasn't worth it
+		std::atomic<int> noEdges{0};           // there is nothing but surface around it
+		std::atomic<int> unclear{0};           // the surface around it has no clear direction
+		bool finishedAll = false;              // there is nothing left to visit
+		int NumStarted(void) const { return started; }   // when it has finished
+
+		// Uses several threads. Returns when there are no more seeds.
+		void Run(int numThreads)
 		{
-			const int x = std::get<0>(ci), y = std::get<1>(ci), z = std::get<2>(ci);
-			return x>=0 && y>=0 && z>=0 && x<NX && y<NY && z<NZ && count[((size_t)z*NY+y)*NX+x]>0;
+			std::vector<std::thread> threads;
+			for(int i = 0; i<numThreads; i++)
+				threads.emplace_back([this,i]{ Work(i); });
+			for(std::thread &t : threads)
+				t.join();
+
+			std::lock_guard<std::mutex> lock(shared.m);
+			shared.noMoreSeeds = true;
+			shared.seedReady.notify_all();
 		}
 
 	private:
-		static constexpr int CELL = 64;   // as PATCH_CHUNK_SIZE in bigpatch.cpp
-		static constexpr int NX = (VOL_OFFSET_X+VOL_SIZE_X)/CELL+1, NY = (VOL_OFFSET_Y+VOL_SIZE_Y)/CELL+1, NZ = (VOL_OFFSET_Z+VOL_SIZE_Z)/CELL+1;
+		enum Result { PICKED, NOT_NOW, NONE_LEFT };
 
-		// Distance from v to the furthest edge of cell c, in one dimension
-		static float Furthest(float v, int c) { return std::max(std::fabs(v-(float)(c*CELL)),std::fabs(v-(float)((c+1)*CELL))); }
-
-		void Change(const float *x, int by)
+		void Work(int threadNum)
 		{
-			const float limit = spacing-1;    // to be on the safe side with rounding
-			if (limit<=0) return;
-			const int n[3] = {NX,NY,NZ};
-			int lo[3],hi[3];
-			for(int k = 0; k<3; k++)
+			std::seed_seq seq{(unsigned)RANDOM_SEED,(unsigned)firstPatch,(unsigned)threadNum};
+			std::mt19937_64 random(seq);
+			std::vector<Vec3> positions;
+
+			std::unique_lock<std::mutex> lock(shared.m);
+			while(!shared.error && !interrupted && (numPatches==0 || started<numPatches))
 			{
-				lo[k] = std::max((int)((x[k]-limit)/CELL)-1,0);
-				hi[k] = std::min((int)((x[k]+limit)/CELL)+1,n[k]-1);
-			}
-			for(int cz = lo[2]; cz<=hi[2]; cz++)
-			for(int cy = lo[1]; cy<=hi[1]; cy++)
-			{
-				const float dz = Furthest(x[2],cz), dy = Furthest(x[1],cy);
-				if (dz*dz+dy*dy>=limit*limit) continue;
-				for(int cx = lo[0]; cx<=hi[0]; cx++)
+				// 'picking' is the number of threads that are looking for a seed at the moment
+				if (shared.growing.size()+picking>=maxGrowing || (numPatches>0 && started+(int)picking>=numPatches))
 				{
-					const float dx = Furthest(x[0],cx);
-					if (dx*dx+dy*dy+dz*dz<limit*limit)
-						count[((size_t)cz*NY+cy)*NX+cx] += (short)by;
-				}
-			}
-		}
-
-		const float spacing;
-		std::vector<short> count;
-};
-
-class Bookkeeper
-{
-	public:
-		Bookkeeper(Exchange &exchange_, int startingPatch_, int numPatches, size_t maxGrowing_, float spacing_) :
-			exchange(exchange_), startingPatch(startingPatch_), nextPatch(startingPatch_), endPatch(startingPatch_+numPatches),
-			maxGrowing(maxGrowing_), spacing(spacing_), blocked(spacing_), random(RANDOM_SEED+(unsigned)startingPatch_) {}
-
-		int kept = 0, rejected = 0;
-		double busySeconds = 0;           // adding patches and picking seeds
-		double saveDelay = 0;             // time that this thread was held up by saving
-		double saveSeconds = 0;           // total time of all saves
-		double finalSaveSeconds = 0;
-		int numSaves = 0;
-		size_t surfaceChunksBefore = 0, surfaceChunksAfter = 0;
-
-		// Runs until all patches are done. Returns false if there was an error.
-		bool Run(void)
-		{
-			bp = OpenBigPatch(SURFACE_DIR);
-			SetBigPatchCacheLimit(bp,SURFACE_CACHE_MAX_POINTS);
-			bpb = OpenBigPatch(BOUNDARY_DIR);
-
-			surfaceChunksBefore = PatchChunkList(bp).size();
-
-			const bool ok = Work();
-
-			NoMoreSeeds();
-			return ok;
-		}
-
-	private:
-		enum PickResult { PICKED, NOT_NOW, NONE_LEFT };
-
-		void NoMoreSeeds(void)
-		{
-			{
-				std::lock_guard<std::mutex> lock(exchange.m);
-				exchange.noMoreSeeds = true;
-			}
-			exchange.seedReady.notify_all();
-		}
-
-		bool Work(void)
-		{
-			auto writeFailed = []()
-			{
-				// surface.bp and boundary.bp stay as they were at the last save (deliberately not closed,
-				// because that would save them, including patches that didn't reach the disk)
-				fprintf(stderr,"Stopped because a patch could not be saved. Fix the problem, then use r to continue from the last save.\n");
-				return false;
-			};
-
-			bool saved = false;
-
-			while(true)
-			{
-				const Clock::time_point t0 = Clock::now();
-				PickSeeds();
-				busySeconds += SecondsSince(t0);
-
-				if (growing.empty())
-					break;
-
-				GrownPatch patch;
-				{
-					std::unique_lock<std::mutex> lock(exchange.m);
-					exchange.patchReady.wait(lock,[this]{ return exchange.stop || !exchange.grown.empty(); });
-					if (exchange.stop)
-						break;
-					patch = std::move(exchange.grown.front());
-					exchange.grown.pop_front();
+					// (With a time limit to notice Ctrl-C)
+					shared.patchDone.wait_for(lock,std::chrono::milliseconds(200));
+					continue;
 				}
 
-				const Clock::time_point t1 = Clock::now();
-				blocked.Remove(growing[patch.patchNum].x);
-				growing.erase(patch.patchNum);
+				positions.clear();
+				for(auto &g : shared.growing)
+					positions.push_back(Vec3(g.second.x[0],g.second.x[1],g.second.x[2]));
+				picking++;
+				lock.unlock();
 
-				if (patch.steps < MIN_PATCH_ITERS)
-				{
-					printf("Patch %d: %d growth steps, rejected\n",patch.patchNum,patch.steps);
-					rejected++;
-					if (patch.patchNum==0)
-					{
-						fprintf(stderr,"ERROR: not enough growth steps (%d) on first seed\n",patch.steps);
-						return false;   // nothing has been added or saved yet
-					}
-				}
-				else
-				{
-					printf("Patch %d: %d growth steps\n",patch.patchNum,patch.steps);
-					if (!Keep(patch))
-						return writeFailed();
-				}
-				busySeconds += SecondsSince(t1);
-
-				// The first patch is saved immediately, so that r has something to continue from
-				const Clock::time_point t2 = Clock::now();
-				if (!saved)
-				{
-					StartSave();
-					if (!FinishSave())
-						return writeFailed();
-					saved = true;
-				}
-				else if (SecondsSince(saveStarted)>SAVE_INTERVAL_SECONDS && !SaveRunning())
-				{
-					if (!FinishSave())
-						return writeFailed();
-					StartSave();
-				}
-				saveDelay += SecondsSince(t2);
-			}
-
-			if (startingPatch>0 && nextPatch==startingPatch && startingPatch<endPatch)
-				fprintf(stderr,"ERROR: no seed could be found in %s, so there is nothing to continue from\n",BOUNDARY_DIR);
-			else if (nextPatch<endPatch && !exchange.stop)
-				printf("::::: ENDING - No seeds left :::::\n");
-
-			NoMoreSeeds();   // the main thread doesn't have to wait for the save
-			surfaceChunksAfter = PatchChunkList(bp).size();
-			printf("Saving surface and boundary\n");
-			fflush(stdout);
-			const Clock::time_point t3 = Clock::now();
-			if (!FinishSave())
-				return writeFailed();
-			StartSave();
-			if (!FinishSave())
-				return writeFailed();
-			finalSaveSeconds = SecondsSince(t3);
-			CloseBigPatch(bpb);
-			CloseBigPatch(bp);
-			return nextPatch>startingPatch || startingPatch==endPatch;
-		}
-
-		bool Keep(GrownPatch &grown)
-		{
-			Patch patch,boundary;
-			patch.BuildFromPoints(grown.points,grown.patchNum);
-			patch.SetPatchNum(grown.patchNum);
-			boundary.BuildFromPoints(grown.boundary,0);
-
-			if (grown.patchNum != 0)
-			{
-				// Given the new patch, which points from the current boundary should we delete?
-				ErasePoints(bpb,patch,0,CURRENT_BOUNDARY_ERASE_DISTANCE);
-				// ... and which points of its own boundary are already covered by the surface?
-				ErasePoints(bp,boundary,1,NEW_BOUNDARY_ERASE_DISTANCE);
-			}
-
-			if (!boundary.Empty())
-				AddToBigPatch(bpb,boundary,grown.patchNum);
-			AddToBigPatch(bp,patch,grown.patchNum);
-
-			kept++;
-			return writer.Add(std::move(patch),grown.patchNum);
-		}
-
-		// Start saving surface.bp and boundary.bp as they are now, in the background.
-		// Only one save can be running, so FinishSave has to be called first.
-		void StartSave(void)
-		{
-			saveStarted = Clock::now();
-			numSaves++;
-			BigPatchSave *surface = PrepareSave(bp);
-			BigPatchSave *boundary = PrepareSave(bpb);
-			const int numPatches = writer.NumAdded();
-			save = std::async(std::launch::async,[=]
-			{
-				// Every patch that they refer to has to be safely on disk before they are.
-				// The surface goes first: boundary points are useless as seeds if their patch is missing from the surface.
-				if (!writer.WaitUntilWritten(numPatches))
-				{
-					AbandonSave(surface);
-					AbandonSave(boundary);
-					return false;
-				}
-				const Clock::time_point t0 = Clock::now();
-				WriteSave(surface);
-				WriteSave(boundary);
-				saveSeconds += SecondsSince(t0);   // only read after this has finished
-				return true;
-			});
-		}
-
-		bool SaveRunning(void)
-		{
-			return save.valid() && save.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
-		}
-
-		// Wait for the save that is running, if any. Returns false if it failed.
-		bool FinishSave(void)
-		{
-			return !save.valid() || save.get();
-		}
-
-		// Keep enough patches growing
-		void PickSeeds(void)
-		{
-			while(nextPatch<endPatch && growing.size()<maxGrowing)
-			{
 				Seed seed;
-				seed.patchNum = nextPatch;
+				const Result result = Pick(random,positions,seed);
 
-				if (nextPatch==0)
-				{
-					const float first[9] = {
-					  SEED_X,SEED_Y,SEED_Z,
-					  SEED_AXIS1_X,SEED_AXIS1_Y,SEED_AXIS1_Z,
-					  SEED_AXIS2_X,SEED_AXIS2_Y,SEED_AXIS2_Z};
-					std::copy(first,first+9,seed.x);
-				}
-				else if (PickSeed(seed) != PICKED)
-					return;
+				lock.lock();
+				picking--;
 
-				nextPatch++;
-				growing[seed.patchNum] = seed;
-				blocked.Add(seed.x);
+				if (result==NONE_LEFT && shared.growing.empty())
 				{
-					std::lock_guard<std::mutex> lock(exchange.m);
-					exchange.seeds.push_back(seed);
+					// (If another thread has just picked the very last one, it will still use it)
+					finishedAll = true;
+					break;
 				}
-				exchange.seedReady.notify_one();
+				if (result != PICKED)
+				{
+					// What is left is close to patches that are growing. Try again when one of them has finished.
+					shared.patchDone.wait_for(lock,std::chrono::milliseconds(50));
+					continue;
+				}
+
+				// Another thread may have picked one near it in the meantime. If so, leave it for later.
+				bool tooClose = false;
+				for(auto &g : shared.growing)
+					tooClose = tooClose || (Vec3(seed.x[0],seed.x[1],seed.x[2])-Vec3(g.second.x[0],g.second.x[1],g.second.x[2])).lengthSquared()<spacing*spacing;
+				if (tooClose)
+					continue;
+
+				seed.patchNum = shared.nextPatch++;
+				started++;
+				shared.growing[seed.patchNum] = seed;
+				shared.seeds.push_back(seed);
+				shared.seedReady.notify_one();
 			}
+			// Other threads may be waiting to see if this one found a seed
+			shared.patchDone.notify_all();
 		}
 
-		// Choose a random point of the boundary, that is far enough from all patches that are growing, as the next
-		// seed, and erase it from the boundary
-		PickResult PickSeed(Seed &seed)
+		// positions: seeds of the patches that are growing
+		Result Pick(std::mt19937_64 &random, const std::vector<Vec3> &positions, Seed &seed)
 		{
-			// Try some random ones first. This nearly always works if there are plenty of possibilities.
-			for(int tries = 0; tries<30 && !PatchChunkList(bpb).empty(); tries++)
+			for(int tries = 0; tries<2000 && !shared.error && !interrupted; tries++)
 			{
-				const std::vector<chunkIndex> &list = PatchChunkList(bpb);
-				const chunkIndex ci = list[random()%list.size()];
-				if (!blocked.IsBlocked(ci) && TryChunk(ci,seed))
-					return PICKED;
-			}
-
-			// Otherwise go through all chunks that could have a suitable point, in random order
-			candidates.clear();
-			for(const chunkIndex &ci : PatchChunkList(bpb))
-				if (!blocked.IsBlocked(ci))
-					candidates.push_back(ci);
-			while(!candidates.empty())
-			{
-				const size_t i = random()%candidates.size();
-				if (TryChunk(candidates[i],seed))
-					return PICKED;
-				candidates[i] = candidates.back();
-				candidates.pop_back();
-			}
-			return growing.empty() ? NONE_LEFT : NOT_NOW;
-		}
-
-		// Look for a seed in one chunk of the boundary, starting at a random point
-		bool TryChunk(const chunkIndex ci, Seed &seed)
-		{
-			const std::vector<gridPoint> *points = PeekPatchPoints(bpb,ci);
-			size_t i = points ? random()%points->size() : 0;
-			for(size_t left = points ? points->size() : 0; left>0; left--, i++)
-			{
-				const gridPoint p = (*points)[i%points->size()];
-				const float x = std::get<2>(p), y = std::get<3>(p), z = std::get<4>(p);
+				int x,y,z;
+				if (!volume.PickOpenVoxel(random,x,y,z))
+					return NONE_LEFT;
+				const Vec3 p(x+0.5f,y+0.5f,z+0.5f);
 
 				bool tooClose = false;
-				for(auto &g : growing)
-					if (Distance(x,y,z,g.second.x[0],g.second.x[1],g.second.x[2]) < spacing)
+				for(const Vec3 &g : positions)
+					if ((p-g).lengthSquared()<spacing*spacing)
 					{
 						tooClose = true;
 						break;
 					}
 				if (tooClose)
-					continue;   // leave it for later
+					continue;
 
-				// Erase the selected point regardless of whether we're going to use it, so that we don't select bad seeds again
-				const bool ok = MakeSeed(p,neighbours,seed);
-				ErasePoints(bpb,x,y,z,0,CURRENT_BOUNDARY_ERASE_DISTANCE);
-				if (ok)
-					return true;
-				points = PeekPatchPoints(bpb,ci);   // it has changed
-				if (!points)
-					return false;
-				left = points->size()+1;
+				// There can be very many voxels that can't be used, but there are fewer every time, so these
+				// don't count as tries
+				const std::vector<patchPoint> here = {patchPoint(0,0,p.x,p.y,p.z)};
+				if (MAX_VISITED_FRACTION<1 && volume.VisitedFraction(x,y,z,surroundings)>MAX_VISITED_FRACTION)
+				{
+					volume.MarkMesh(here,nearSeed,SurfaceVolume::TRIED);
+					mostlyVisited++;
+					tries--;
+					continue;
+				}
+
+				Vec3 normal;
+				const SurfaceVolume::NormalResult result = volume.Normal(x,y,z,normal);
+				if (result != SurfaceVolume::NORMAL_OK)
+				{
+					const bool isSolid = result==SurfaceVolume::NORMAL_NO_EDGES;
+					volume.MarkMesh(here,isSolid ? solid : nearSeed,SurfaceVolume::TRIED);
+					(isSolid ? noEdges : unclear)++;
+					tries--;
+					continue;
+				}
+				Orient(p,normal,seed);
+				return PICKED;
 			}
-			return false;
+			return NOT_NOW;
 		}
 
-		// Work out the orientation of a seed from its neighbours in the surface. Returns false if it can't be used.
-		bool MakeSeed(const gridPoint &p, std::vector<gridPoint> &neighbours, Seed &seed)
+		// The mesh is perpendicular to the normal. Its x axis is as close as possible to the z axis of the volume, so
+		// that patches are rotated similarly. The normal could point either way: choose the one that points
+		// away from the central axis of the volume, so that most patches aren't flipped relative to each other.
+		static void Orient(const Vec3 &p, Vec3 n, Seed &seed)
 		{
-			const float x = std::get<2>(p), y = std::get<3>(p), z = std::get<4>(p);
+			const Vec3 outwards(p.x-(VOL_OFFSET_X+VOL_SIZE_X/2),p.y-(VOL_OFFSET_Y+VOL_SIZE_Y/2),0);
+			if (Vec3::dot(n,outwards)<0)
+				n = n*-1.0f;
 
-			// Not near the edge of the volume
-			if (!(x-VOL_OFFSET_X>8 && x-VOL_OFFSET_X<VOL_SIZE_X-8 &&
-			      y-VOL_OFFSET_Y>8 && y-VOL_OFFSET_Y<VOL_SIZE_Y-8 &&
-			      z-VOL_OFFSET_Z>8 && z-VOL_OFFSET_Z<VOL_SIZE_Z-8))
-				return false;
+			// Where the sheet is horizontal, use the volume's x axis instead
+			const Vec3 up = std::fabs(n.z)<0.95f ? Vec3(0,0,1) : Vec3(1,0,0);
+			const Vec3 xAxis = (up-n*Vec3::dot(up,n)).normalized();
+			const Vec3 yAxis = Vec3::cross(n,xAxis);
 
-			neighbours.clear();
-			neighbours.push_back(p);
-			FindBigPatchPointNeighbours(bp,p,neighbours);
+			seed.x[0] = p.x; seed.x[1] = p.y; seed.x[2] = p.z;
+			seed.x[3] = yAxis.x; seed.x[4] = yAxis.y; seed.x[5] = yAxis.z;
+			seed.x[6] = xAxis.x; seed.x[7] = xAxis.y; seed.x[8] = xAxis.z;
+		}
 
-			// If it only has one neighbour, look for neighbours of this neighbour
-			if (neighbours.size()==2)
+		Shared &shared;
+		SurfaceVolume &volume;
+		const int numPatches;             // 0 = no limit
+		const size_t maxGrowing;
+		const float spacing;
+		const Ball &nearSeed;
+		const Ball solid,surroundings;
+		const int firstPatch;
+
+		// These are protected by shared.m
+		int started = 0;                  // number of patches started in this run
+		size_t picking = 0;
+};
+
+// ---------------------------------------------------------------------------------------------
+// Workers
+// ---------------------------------------------------------------------------------------------
+
+// Measures how far the surface extends to either side of patches, to find out if the visited distance is
+// big enough. If it isn't, parts of the surface that are covered by a patch are left unvisited.
+class ThicknessCheck
+{
+	public:
+		ThicknessCheck() { for(auto &c : counts) c = 0; }
+
+		void Add(const SurfaceVolume &volume, const std::vector<patchPoint> &points)
+		{
+			// A few points of each patch are enough. Consecutive points are neighbours in the mesh's y direction.
+			for(size_t i = 20; i+140<points.size(); i += 97)
 			{
-				const gridPoint singleNeighbour = neighbours[1];
-				neighbours.clear();
-				neighbours.push_back(singleNeighbour);
-				FindBigPatchPointNeighbours(bp,singleNeighbour,neighbours);
+				const patchPoint &p = points[i], &q = points[i+1];
+				if (q.x != p.x || q.y != p.y+1) continue;
+				// Find the neighbour in the x direction
+				const patchPoint *r = NULL;
+				for(size_t j = i+1; j<points.size() && points[j].x<=p.x+1; j++)
+					if (points[j].x==p.x+1 && points[j].y==p.y)
+						r = &points[j];
+				if (!r) continue;
+				const Vec3 n = Vec3::cross(q.v-p.v,r->v-p.v).normalized();
+
+				int furthest = 0;
+				for(int side = -1; side<=1; side += 2)
+					for(int k = 0; k<MAX; k++)
+					{
+						const Vec3 v = p.v+n*(side*(k*0.5f));
+						if (!volume.IsSurface((int)std::floor(v.x),(int)std::floor(v.y),(int)std::floor(v.z)))
+							break;
+						furthest = std::max(furthest,k);
+					}
+				counts[furthest]++;
 			}
+		}
 
-			// The neighbour[0] point should have neighbours in two different axis directions
-			// (opposite directions are no good either). If not, don't use this point
-			int axis1 = 0;
-			for(int k = 2; k<=3 && k<(int)neighbours.size() && !axis1; k++)
+		void Report(float distance)
+		{
+			long long total = 0, over = 0;
+			for(int k = 0; k<MAX; k++)
 			{
-				const float dx01 = std::get<0>(neighbours[0])-std::get<0>(neighbours[1]);
-				const float dy01 = std::get<1>(neighbours[0])-std::get<1>(neighbours[1]);
-				const float dx02 = std::get<0>(neighbours[0])-std::get<0>(neighbours[k]);
-				const float dy02 = std::get<1>(neighbours[0])-std::get<1>(neighbours[k]);
-				if (std::fabs(DotProduct(dx01,dy01,dx02,dy02))<0.01)
-					axis1 = k;
+				total += counts[k];
+				if (k*0.5f>distance) over += counts[k];
 			}
-			if (!axis1)
-				return false;
-
-			seed.x[0] = x; seed.x[1] = y; seed.x[2] = z;
-			for(int a = 0; a<2; a++)
+			if (total<100) return;
+			long long sum = 0;
+			int k = 0;
+			for(; k<MAX; k++)
 			{
-				const gridPoint &n = neighbours[a==0 ? 1 : axis1];
-				const Vec3 v = Vec3(std::get<2>(neighbours[0])-std::get<2>(n),
-				                    std::get<3>(neighbours[0])-std::get<3>(n),
-				                    std::get<4>(neighbours[0])-std::get<4>(n)).normalized();
-				seed.x[3+3*a] = v.x; seed.x[4+3*a] = v.y; seed.x[5+3*a] = v.z;
+				sum += counts[k];
+				if (sum*100>=total*95) break;
+			}
+			printf("Thickness: the surface extends further than the visited distance (%g) from patches in %.1f%% of places. %g would be enough for 95%%\n",
+			       distance,100.0*over/total,std::ceil(k*0.5f));
+			if (over*20>total)
+				printf("  The surface that is left over at the sides will be used for more patches. Consider using a larger distance.\n");
+		}
+
+	private:
+		static constexpr int MAX = 24;   // steps of half a voxel
+		std::atomic<long long> counts[MAX];
+};
+
+class Worker
+{
+	public:
+		Worker(Shared &shared_, SurfaceVolume &volume_, const Ball &visited_, const Ball &tried_, const Ball &near_, ThicknessCheck &thickness_) :
+			shared(shared_), volume(volume_), visited(visited_), tried(tried_), nearSeed(near_), thickness(thickness_) {}
+
+		void Run(void)
+		{
+			std::unique_lock<std::mutex> lock(shared.m);
+			while(true)
+			{
+				shared.patchReady.wait(lock,[this]{ return shared.error || shared.allGrown || !shared.grown.empty(); });
+				if (shared.error || shared.grown.empty())
+					return;
+				GrownPatch patch = std::move(shared.grown.front());
+				shared.grown.pop_front();
+				const Seed seed = shared.growing[patch.patchNum];
+				lock.unlock();
+
+				const bool ok = Process(patch,seed);
+
+				lock.lock();
+				shared.growing.erase(patch.patchNum);
+				shared.patchDone.notify_all();
+				if (!ok)
+				{
+					lock.unlock();
+					shared.Stop();
+					return;
+				}
+			}
+		}
+
+	private:
+		bool Process(const GrownPatch &patch, const Seed &seed)
+		{
+			const std::vector<patchPoint> start = {patchPoint(0,0,seed.x[0],seed.x[1],seed.x[2])};
+
+			if (patch.steps>=MIN_PATCH_ITERS)
+			{
+				// Save it first, so that nothing is ever marked as visited by a patch that doesn't exist
+				std::string error;
+				if (!WritePatchFile(patch.points,patch.patchNum,error))
+				{
+					fprintf(stderr,"ERROR saving patch: %s\n",error.c_str());
+					return false;
+				}
+				volume.MarkMesh(patch.points,visited,SurfaceVolume::VISITED);
+				// Usually already visited, but the patch may have moved away from its seed
+				volume.MarkMesh(start,nearSeed,SurfaceVolume::TRIED);
+				thickness.Add(volume,patch.points);
+				shared.kept++;
+			}
+			else
+			{
+				float extent = 0;
+				for(const patchPoint &p : patch.points)
+					extent = std::max(extent,std::max(std::fabs(p.x),std::fabs(p.y)));
+				std::vector<patchPoint> inner;
+				for(const patchPoint &p : patch.points)
+					if (std::max(std::fabs(p.x),std::fabs(p.y))<=extent*TRIED_FRACTION)
+						inner.push_back(p);
+				volume.MarkMesh(inner,visited,SurfaceVolume::TRIED);
+				volume.MarkMesh(start,tried,SurfaceVolume::TRIED);
+				shared.rejected++;
 			}
 			return true;
 		}
 
-		Exchange &exchange;
-		const int startingPatch;
-		int nextPatch;
-		const int endPatch;
-		const size_t maxGrowing;
-		const float spacing;
-		BlockedCells blocked;
-		std::mt19937 random;              // rand() only goes up to 32767 on Windows, too few for large boundaries
-		std::map<int,Seed> growing;       // every patch whose result hasn't been dealt with yet
-		BigPatch *bp = NULL, *bpb = NULL;
-		std::vector<gridPoint> neighbours;
-		std::vector<chunkIndex> candidates;
-		PatchWriter writer;
-		Clock::time_point saveStarted;
-		std::future<bool> save;           // must be after writer, which it uses
+		Shared &shared;
+		SurfaceVolume &volume;
+		const Ball &visited,&tried,&nearSeed;
+		ThicknessCheck &thickness;
 };
 
 // ---------------------------------------------------------------------------------------------
 // GPU
 // ---------------------------------------------------------------------------------------------
 
+// Totals for all sections
+struct GpuStats
+{
+	int numSlots = 0, lowestLimit = INT_MAX, poolBricks = 0, numBricks = 0;
+	unsigned long long growingSum = 0, growingRounds = 0, slotRounds = 0, voxelWaits = 0, bricksSent = 0, bricksEvicted = 0, vfComputed = 0;
+	double idleSeconds = 0, waitSeconds = 0, submitSeconds = 0;
+	size_t deviceBytes = 0;
+
+	void Print(void) const
+	{
+		printf("GPU: %d slots, %.1f patches growing on average; %llu rounds; %.0fMB used\n",
+		       numSlots,growingRounds ? (double)growingSum/growingRounds : 0.0,growingRounds,deviceBytes/1048576.0);
+		printf("  patches waiting for voxels %.0f%% of the time\n",slotRounds ? 100.0*voxelWaits/slotRounds : 0.0);
+		printf("  main thread: waited for GPU %.1fs, giving work to GPU %.1fs, waiting for seeds %.1fs\n",waitSeconds,submitSeconds,idleSeconds);
+		printf("  %llu bricks sent to GPU, %llu evicted (space for %d of %d); %llu vector fields\n",
+		       bricksSent,bricksEvicted,poolBricks,numBricks,vfComputed);
+		if (lowestLimit<numSlots)
+			printf("The GPU doesn't have enough memory for the voxels of %d patches: only %d were grown at the same time for a while\n",numSlots,lowestLimit);
+	}
+};
+
 class Grower
 {
 	public:
-		Grower(Exchange &exchange_, int numSlots_) :
-			exchange(exchange_), numSlots(numSlots_), slotLimit(numSlots_), lowestLimit(numSlots_),
-			volume(SURFACE_ZARR,LoaderThreads(),VOLUME_CACHE_BYTES), packed(IsPacked(volume)),
-			engine(numSlots_,TICKS_PER_ROUND,packed), requested(NUM_PAGES,0)
+		Grower(Shared &shared_, SurfaceVolume &volume_, int numSlots_) :
+			shared(shared_), volume(volume_), numSlots(numSlots_), slotLimit(numSlots_), lowestLimit(numSlots_),
+			engine(numSlots_,TICKS_PER_ROUND,volume_.NumBricks()), requested(NUM_PAGES,0)
 		{
+			std::vector<char> empty(NUM_PAGES);
+			for(int i = 0; i<NUM_PAGES; i++)
+				empty[i] = volume.BrickVoxels(i)==NULL;
+			engine.SetEmptyBricks(empty);
+
 			for(int i = numSlots-1; i>=0; i--)
 				freeSlots.push_back(i);
 		}
 
-		// Grow patches until the bookkeeper has no more seeds
+		// Grow patches until the seeder has no more seeds
 		void Run(void)
 		{
 			started = lastReport = Clock::now();
-			while(true)
+			while(!shared.error)
 			{
 				TakeSeeds();
 				StartPatches();
@@ -756,10 +611,10 @@ class Grower
 					while(engine.RoundsInFlight()>0)
 						CollectRound();
 					const Clock::time_point t0 = Clock::now();
-					std::unique_lock<std::mutex> lock(exchange.m);
-					exchange.seedReady.wait(lock,[this]{ return !exchange.seeds.empty() || exchange.noMoreSeeds; });
+					std::unique_lock<std::mutex> lock(shared.m);
+					shared.seedReady.wait(lock,[this]{ return shared.error || !shared.seeds.empty() || shared.noMoreSeeds; });
 					idleSeconds += SecondsSince(t0);
-					if (exchange.seeds.empty())
+					if (shared.seeds.empty())
 						return;
 					continue;
 				}
@@ -777,65 +632,43 @@ class Grower
 			}
 		}
 
-		void PrintStats(void)
+		void AddStats(GpuStats &total)
 		{
 			const PatchEngine::Stats &s = engine.GetStats();
-			const VolumeCache::Stats v = volume.GetStats();
-			printf("GPU: %d slots, %.1f patches growing on average; %llu rounds; %.0fMB used\n",
-			       numSlots,growingRounds ? (double)growingSum/growingRounds : 0.0,s.rounds,s.deviceBytes/1048576.0);
-			printf("  patches waiting for voxels %.0f%% of the time\n",s.slotRounds ? 100.0*s.voxelWaits/s.slotRounds : 0.0);
-			printf("  main thread: waited for GPU %.1fs, giving work to GPU %.1fs, nothing to do %.1fs\n",s.waitSeconds,s.submitSeconds,idleSeconds);
-			printf("Voxels: %llu zarr chunks loaded by %d threads, taking %.1fs each; %.0fMB in memory\n",
-			       v.chunksLoaded,v.numThreads,v.loadSeconds/v.numThreads,v.bytes/1048576.0);
-			printf("  %llu bricks sent to GPU, %llu evicted (space for %d); %llu vector fields, cache emptied %llu times\n",
-			       s.bricksSent,s.bricksEvicted,s.poolBricks,s.vfComputed,s.tableFlushes);
-			if (lowestLimit<numSlots)
-				printf("The GPU doesn't have enough memory for the voxels of %d patches: only %d were grown at the same time for a while\n",numSlots,lowestLimit);
+			total.numSlots = numSlots;
+			total.lowestLimit = std::min(total.lowestLimit,lowestLimit);
+			total.growingSum += growingSum;
+			total.growingRounds += growingRounds;
+			total.idleSeconds += idleSeconds;
+			total.waitSeconds += s.waitSeconds;
+			total.submitSeconds += s.submitSeconds;
+			total.slotRounds += s.slotRounds;
+			total.voxelWaits += s.voxelWaits;
+			total.bricksSent += s.bricksSent;
+			total.bricksEvicted += s.bricksEvicted;
+			total.vfComputed += s.vfComputed;
+			total.poolBricks = std::max(total.poolBricks,s.poolBricks);
+			total.numBricks = std::max(total.numBricks,volume.NumBricks());
+			total.deviceBytes = std::max(total.deviceBytes,s.deviceBytes);
 		}
 
 	private:
-		// Look at the part of the volume that the first seed is in
-		static bool IsPacked(VolumeCache &volume)
-		{
-			bool p;
-			volume.Voxel((int)SEED_X,(int)SEED_Y,(int)SEED_Z,&p);
-			if (!p)
-				printf("The surface zarr has values other than 0 and 255. This is slower and uses more memory.\n");
-			return p;
-		}
-
-		static int LoaderThreads(void)
-		{
-			return std::min(std::max((int)std::thread::hardware_concurrency()-3,2),24);
-		}
-
 		void TakeSeeds(void)
 		{
 			std::deque<Seed> newSeeds;
 			{
-				std::lock_guard<std::mutex> lock(exchange.m);
-				newSeeds.swap(exchange.seeds);
+				std::lock_guard<std::mutex> lock(shared.m);
+				newSeeds.swap(shared.seeds);
 			}
 			for(const Seed &s : newSeeds)
 			{
-				// Only the seed point from parameters.h can be wrong: others were on the surface when they were added
-				if (s.patchNum==0 && volume.Voxel((int)s.x[0],(int)s.x[1],(int)s.x[2]) != 255)
-				{
-					printf("Seed point is not a surface point\n");
-					GrownPatch g;
-					g.patchNum = s.patchNum;
-					g.steps = 0;
-					HandOver(std::move(g));
-					continue;
-				}
-
-				// Load the voxels around it now, so that they are there by the time it gets a slot
-				const int r = QUADMESH_SIZE+6;
-				for(int bz = ((int)s.x[2]-r+VOL_OFFSET_Z)/BRICK_SIZE; bz<=((int)s.x[2]+r+VOL_OFFSET_Z)/BRICK_SIZE; bz++)
-				for(int by = ((int)s.x[1]-r+VOL_OFFSET_Y)/BRICK_SIZE; by<=((int)s.x[1]+r+VOL_OFFSET_Y)/BRICK_SIZE; by++)
-				for(int bx = ((int)s.x[0]-r+VOL_OFFSET_X)/BRICK_SIZE; bx<=((int)s.x[0]+r+VOL_OFFSET_X)/BRICK_SIZE; bx++)
-					if (bx>=0 && by>=0 && bz>=0 && bx<BRICKS_X && by<BRICKS_Y && bz<BRICKS_Z)
-						RequestBrick((bz*BRICKS_Y+by)*BRICKS_X+bx,false);
+				// Send the voxels around it, so that it can start straight away
+				const int r = QUADMESH_SIZE+20;
+				for(int bz = ((int)s.x[2]-r)/BRICK_SIZE; bz<=((int)s.x[2]+r)/BRICK_SIZE; bz++)
+				for(int by = ((int)s.x[1]-r)/BRICK_SIZE; by<=((int)s.x[1]+r)/BRICK_SIZE; by++)
+				for(int bx = ((int)s.x[0]-r)/BRICK_SIZE; bx<=((int)s.x[0]+r)/BRICK_SIZE; bx++)
+					if (bx<BRICKS_X && by<BRICKS_Y && bz<BRICKS_Z)
+						RequestBrick((bz*BRICKS_Y+by)*BRICKS_X+bx);
 				waiting.push_back(s);
 			}
 		}
@@ -879,37 +712,20 @@ class Grower
 			}
 		}
 
-		void RequestBrick(int page, bool urgent)
+		void RequestBrick(int page)
 		{
-			const char level = urgent ? 2 : 1;
-			if (engine.HasBrick(page) || requested[page]>=level) return;
-			requested[page] = level;
-			volume.Request(page,urgent);
+			if (engine.HasBrick(page) || requested[page]) return;
+			requested[page] = 1;
+			toSend.push_back(page);
 		}
 
 		void SendBricks(void)
 		{
-			volume.TakeLoaded(toSend);
-			size_t n = 0;
-			for(; n<toSend.size(); n++)
+			while(!toSend.empty() && engine.SendBrick(toSend.front(),volume.BrickVoxels(toSend.front())))
 			{
-				const VolumeCache::Brick &b = toSend[n];
-				const unsigned char *voxels = b.voxels.get();
-				if (voxels && b.packed != packed)
-				{
-					if (packed)
-						throw std::runtime_error("The surface zarr has values other than 0 and 255, but not around the seed point in parameters.h, "
-						                         "so this wasn't expected. Make Grower::IsPacked in patchgen.cpp return false.");
-					expanded.resize(BRICK_VOXELS);
-					for(int i = 0; i<BRICK_VOXELS; i++)
-						expanded[i] = ((voxels[i/8]>>(i%8))&1) ? 255 : 0;
-					voxels = expanded.data();
-				}
-				if (!engine.SendBrick(b.page,voxels))
-					break;
-				requested[b.page] = 0;
+				requested[toSend.front()] = 0;
+				toSend.pop_front();
 			}
-			toSend.erase(toSend.begin(),toSend.begin()+n);
 		}
 
 		void CollectRound(void)
@@ -919,107 +735,299 @@ class Grower
 			for(int slot : freed)
 				freeSlots.push_back(slot);
 			for(int page : wanted)
-				RequestBrick(page,true);
+				RequestBrick(page);
 			for(int page : nearby)
-				RequestBrick(page,false);
+				RequestBrick(page);
 
 			for(const FinishedSheet &f : finished)
 			{
 				GrownPatch g;
 				g.patchNum = f.tag;
 				g.steps = f.state.growth;
-				if (g.steps>=MIN_PATCH_ITERS)
+				g.points.reserve(f.state.points);
+				for(int x = 0; x<SHEET_SIZE; x++)
+				for(int y = 0; y<SHEET_SIZE; y++)
 				{
-					g.points.reserve(f.state.points);
-					for(int x = 0; x<SHEET_SIZE; x++)
-					for(int y = 0; y<SHEET_SIZE; y++)
-					{
-						const int cell = x*SHEET_SIZE+y;
-						if (!f.birth[cell]) continue;
-						const Vec4f &p = f.pos[cell];
-						g.points.push_back(patchPoint((float)(x-SHEET_SIZE/2),(float)(y-SHEET_SIZE/2),p.x,p.y,p.z));
-						if (f.state.lastBirth>0 && f.birth[cell]==f.state.lastBirth)
-						{
-							const Vec4f &b = f.birthPos[cell];
-							g.boundary.push_back(patchPoint((float)(x-SHEET_SIZE/2),(float)(y-SHEET_SIZE/2),b.x,b.y,b.z));
-						}
-					}
+					const int cell = x*SHEET_SIZE+y;
+					if (!f.birth[cell]) continue;
+					const Vec4f &p = f.pos[cell];
+					g.points.push_back(patchPoint((float)(x-SHEET_SIZE/2),(float)(y-SHEET_SIZE/2),p.x,p.y,p.z));
 				}
-				HandOver(std::move(g));
+				{
+					std::lock_guard<std::mutex> lock(shared.m);
+					shared.grown.push_back(std::move(g));
+				}
+				shared.patchReady.notify_one();
 				unfinished--;
 			}
-		}
-
-		void HandOver(GrownPatch &&g)
-		{
-			finishedCount++;
-			{
-				std::lock_guard<std::mutex> lock(exchange.m);
-				exchange.grown.push_back(std::move(g));
-			}
-			exchange.patchReady.notify_one();
 		}
 
 		void Report(void)
 		{
 			size_t backlog;
 			{
-				std::lock_guard<std::mutex> lock(exchange.m);
-				backlog = exchange.grown.size();
+				std::lock_guard<std::mutex> lock(shared.m);
+				backlog = shared.grown.size();
 			}
-			printf("---- %d patches in %.0fs, %.1f per second lately. Growing %d of %d, %d seeds ready, %d waiting for bookkeeping\n",
-			       finishedCount,SecondsSince(started),(finishedCount-lastCount)/SecondsSince(lastReport),
-			       unfinished,numSlots,(int)waiting.size(),(int)backlog);
+			const int kept = shared.kept, done = kept+shared.rejected;
+			printf("---- %d patches in %.0fs (%d kept), %.1f per second lately. Growing %d of %d, %d seeds ready, %d waiting to be saved. Visited %.2f%%\n",
+			       done,SecondsSince(started),kept,(done-lastCount)/SecondsSince(lastReport),
+			       unfinished,numSlots,(int)waiting.size(),(int)backlog,100.0*volume.VisitedVoxels()/volume.SurfaceVoxels());
 			fflush(stdout);
 			lastReport = Clock::now();
-			lastCount = finishedCount;
+			lastCount = done;
 		}
 
-		Exchange &exchange;
+		Shared &shared;
+		SurfaceVolume &volume;
 		const int numSlots;
 		int slotLimit, lowestLimit;       // slots that may be used at the moment
 		int quietRounds = 0;
 		unsigned long long lastInUse = 0;
-		VolumeCache volume;
-		const bool packed;                // whether voxels are sent as 1 bit each
 		PatchEngine engine;
-		std::vector<unsigned char> expanded;
 
 		std::vector<int> freeSlots;
 		std::deque<Seed> waiting;         // seeds that don't have a slot yet
 		int unfinished = 0;               // patches started whose sheets haven't arrived yet
-		std::vector<char> requested;      // per brick: 1 = has been requested from volume, 2 = urgently
-		std::vector<VolumeCache::Brick> toSend;
+		std::vector<char> requested;      // per brick: is in toSend
+		std::deque<int> toSend;
 
 		std::vector<int> freed,wanted,nearby;
 		std::vector<FinishedSheet> finished;
 
-		int finishedCount = 0, lastCount = 0;
+		int lastCount = 0;
 		unsigned long long growingSum = 0, growingRounds = 0;
 		double idleSeconds = 0;
 		Clock::time_point started,lastReport;
 };
 
-// startingPatch is 0 for a new run. Returns false if there was an error.
-static bool GeneratePatches(int startingPatch, int numPatches, int numSlots, int spacing)
+// ---------------------------------------------------------------------------------------------
+// Main program
+// ---------------------------------------------------------------------------------------------
+
+struct Options
 {
-	const Clock::time_point t0 = Clock::now();
-	Exchange exchange;
+	int numPatches = 1000;
+	int slots = DEFAULT_SLOTS;
+	float distance = DEFAULT_DISTANCE;
+	float spacing = DEFAULT_SPACING;
+	double memory = 0;     // GB for the surface; 0 = depends on how much is free
+};
+
+static int NumThreads(int reserve, int highest)
+{
+	return std::min(std::max((int)std::thread::hardware_concurrency()-reserve,2),highest);
+}
+
+// While this exists, everything written to stdout goes to a file
+class RedirectStdout
+{
+	public:
+		RedirectStdout(const char *fileName, bool append) : saved(-1)
+		{
+			fflush(stdout);
+			FILE *f = fopen(fileName,append ? "a" : "w");
+			if (!f) return;
+#ifdef _WIN32
+			saved = _dup(_fileno(stdout));
+			if (saved>=0) _dup2(_fileno(f),_fileno(stdout));
+#else
+			saved = dup(fileno(stdout));
+			if (saved>=0) dup2(fileno(f),fileno(stdout));
+#endif
+			fclose(f);
+		}
+		~RedirectStdout()
+		{
+			if (saved<0) return;
+			fflush(stdout);
+#ifdef _WIN32
+			_dup2(saved,_fileno(stdout));
+			_close(saved);
+#else
+			dup2(saved,fileno(stdout));
+			close(saved);
+#endif
+		}
+		RedirectStdout(const RedirectStdout &) = delete;
+		RedirectStdout &operator=(const RedirectStdout &) = delete;
+	private:
+		int saved;
+};
+
+// Physical memory that isn't being used, in bytes
+static double FreeMemory(void)
+{
+#ifdef _WIN32
+	MEMORYSTATUSEX status;
+	status.dwLength = sizeof(status);
+	return GlobalMemoryStatusEx(&status) ? (double)status.ullAvailPhys : 0;
+#else
+	double kb = 0;
+	if (FILE *f = fopen("/proc/meminfo","r"))
+	{
+		char line[256];
+		while(fgets(line,sizeof(line),f))
+			if (sscanf(line,"MemAvailable: %lf",&kb)==1)
+				break;
+		fclose(f);
+	}
+	return kb*1024;
+#endif
+}
+
+// Patches that were saved, but aren't included in the visited zarr, because the program didn't finish normally
+class MissingPatches
+{
+	public:
+		explicit MissingPatches(const std::vector<int> &numbers)
+		{
+			for(int n : numbers)
+				patches.push_back({n,false,0,0});
+		}
+		bool Empty(void) const { return patches.empty(); }
+
+		// Mark everything near them as visited, as far as it is loaded
+		bool Mark(SurfaceVolume &volume, const Ball &ball)
+		{
+			if (patches.empty())
+				return true;
+			printf("Marking the surface near patches that aren't in the visited zarr yet (%d)\n",(int)patches.size());
+			fflush(stdout);
+
+			const float lo = (float)volume.LoadedStart()*LAYER_SIZE-REACH, hi = (float)volume.LoadedEnd()*LAYER_SIZE+REACH;
+			std::atomic<size_t> next(0);
+			std::atomic<bool> ok(true);
+			std::vector<std::thread> threads;
+			for(int t = NumThreads(0,16); t>0; t--)
+				threads.emplace_back([&]
+				{
+					std::vector<patchPoint> points;
+					for(size_t i = next++; i<patches.size() && ok; i = next++)
+					{
+						Entry &e = patches[i];
+						if (e.known && (e.zMax<lo || e.zMin>hi))
+							continue;
+						if (!ReadPatchFile(e.number,points))
+						{
+							fprintf(stderr,"ERROR: unable to read patch %d\n",e.number);
+							ok = false;
+							return;
+						}
+						e.known = true;
+						e.zMin = 1e9f;
+						e.zMax = -1e9f;
+						for(const patchPoint &p : points)
+						{
+							e.zMin = std::min(e.zMin,p.v.z);
+							e.zMax = std::max(e.zMax,p.v.z);
+						}
+						volume.MarkMesh(points,ball,SurfaceVolume::VISITED);
+					}
+				});
+			for(std::thread &t : threads)
+				t.join();
+			return ok;
+		}
+
+		// Call this after the visited zarr has been saved: forget patches that don't go beyond what is loaded
+		void Saved(const SurfaceVolume &volume)
+		{
+			const float hi = (float)volume.LoadedEnd()*LAYER_SIZE-REACH;
+			const bool all = volume.LoadedEnd()==NUM_LAYERS;
+			patches.erase(std::remove_if(patches.begin(),patches.end(),[&](const Entry &e) { return all || (e.known && e.zMax<hi); }),patches.end());
+		}
+
+	private:
+		static constexpr float REACH = Ball::MAX_DISTANCE+2;
+		struct Entry
+		{
+			int number;
+			bool known;        // whether zMin and zMax are
+			float zMin,zMax;
+		};
+		std::vector<Entry> patches;
+};
+
+// Contents of VISITED_COUNT_FILE
+struct Progress
+{
+	int included = 0;          // all patches before this are included in the visited zarr
+	int layer = 0;             // where to start
+
+	void Read(void)
+	{
+		if (FILE *fi = fopen(VISITED_COUNT_FILE,"r"))
+		{
+			if (fscanf(fi,"%d",&included) != 1) included = 0;
+			else if (fscanf(fi,"%d",&layer) != 1) layer = 0;
+			if (layer<0 || layer>=NUM_LAYERS) layer = 0;
+			fclose(fi);
+		}
+	}
+
+	bool Write(void) const
+	{
+		const std::string tmpName = std::string(VISITED_COUNT_FILE)+".tmp";
+		FILE *fo = fopen(tmpName.c_str(),"w");
+		if (!fo)
+			return false;
+		const bool ok = fprintf(fo,"%d\n%d\n",included,layer)>0;
+		std::error_code ec;
+		if (fclose(fo)!=0 || !ok)
+			return false;
+		fs::rename(tmpName,VISITED_COUNT_FILE,ec);
+		return !ec;
+	}
+};
+
+// Totals for the whole run
+struct RunStats
+{
+	GpuStats gpu;
+	ThicknessCheck thickness;
+	int kept = 0, rejected = 0, mostlyVisited = 0, noEdges = 0, unclear = 0;
+	size_t newlyVisited = 0;
+	double loadSeconds = 0, growSeconds = 0, saveSeconds = 0;
+};
+
+struct SectionResult
+{
+	bool error = false;
+	bool nothingLeft = false;
+	int started = 0;           // number of patches
+};
+
+// Grow patches from seeds in the core of the volume's window
+static SectionResult GrowSection(SurfaceVolume &volume, const Options &options, int numPatches, int &nextPatch, RunStats &stats)
+{
+	SectionResult result;
+	const Ball visited(options.distance),tried(TRIED_DISTANCE),nearSeed(2);
+	Shared shared;
+	shared.nextPatch = nextPatch;
+
 	std::unique_ptr<Grower> grower;
 	try
 	{
-		grower = std::make_unique<Grower>(exchange,numSlots);
+		grower = std::make_unique<Grower>(shared,volume,options.slots);
 	}
 	catch(const std::exception &e)
 	{
 		fprintf(stderr,"ERROR: unable to use the GPU: %s\n",e.what());
-		return false;
+		result.error = true;
+		return result;
 	}
 
+	const Clock::time_point t0 = Clock::now();
+
 	// A few more seeds than slots, so that there is always one ready when a slot becomes free
-	Bookkeeper bookkeeper(exchange,startingPatch,numPatches,(size_t)numSlots+numSlots/4+2,(float)spacing);
-	bool ok = false, failed = false;
-	std::thread bookkeeperThread([&]{ ok = bookkeeper.Run(); });
+	Seeder seeder(shared,volume,numPatches,(size_t)options.slots+options.slots/4+2,options.spacing,nearSeed);
+	std::thread seederThread([&]{ seeder.Run(std::min(NumThreads(0,24)/3+1,8)); });
+
+	Worker worker(shared,volume,visited,tried,nearSeed,stats.thickness);
+	std::vector<std::thread> workers;
+	for(int i = NumThreads(3,12); i>0; i--)
+		workers.emplace_back([&]{ worker.Run(); });
 
 	try
 	{
@@ -1027,48 +1035,227 @@ static bool GeneratePatches(int startingPatch, int numPatches, int numSlots, int
 	}
 	catch(const std::exception &e)
 	{
-		fprintf(stderr,"ERROR: %s\nStopping. Use r to continue.\n",e.what());
-		failed = true;
-		{
-			std::lock_guard<std::mutex> lock(exchange.m);
-			exchange.stop = true;
-		}
-		exchange.patchReady.notify_all();
+		fprintf(stderr,"ERROR: %s\n",e.what());
+		shared.Stop();
 	}
-	bookkeeperThread.join();
+	{
+		std::lock_guard<std::mutex> lock(shared.m);
+		shared.allGrown = true;
+	}
+	shared.patchReady.notify_all();
+	for(std::thread &t : workers)
+		t.join();
+	seederThread.join();
 
-	const double seconds = SecondsSince(t0);
-	grower->PrintStats();
-	printf("Bookkeeping %.1fs; %d saves took %.1fs in the background, held things up for %.1fs, and %.1fs at the end\n",
-	       bookkeeper.busySeconds,bookkeeper.numSaves,bookkeeper.saveSeconds,bookkeeper.saveDelay,bookkeeper.finalSaveSeconds);
-	printf("Surface: %d new chunks of 64x64x64 voxels, now %d\n",(int)bookkeeper.surfaceChunksAfter-(int)bookkeeper.surfaceChunksBefore,
-	       (int)bookkeeper.surfaceChunksAfter);
-	printf("Kept %d patches, rejected %d. %.1fs, %.2f patches per second\n",bookkeeper.kept,bookkeeper.rejected,
-	       seconds,(bookkeeper.kept+bookkeeper.rejected)/seconds);
-	return ok && !failed;
+	stats.growSeconds += SecondsSince(t0);
+	stats.kept += shared.kept;
+	stats.rejected += shared.rejected;
+	stats.mostlyVisited += seeder.mostlyVisited;
+	stats.noEdges += seeder.noEdges;
+	stats.unclear += seeder.unclear;
+	grower->AddStats(stats.gpu);
+
+	nextPatch = shared.nextPatch;
+	result.error = shared.error;
+	result.nothingLeft = seeder.finishedAll;
+	result.started = seeder.NumStarted();
+	return result;
 }
 
-// ---------------------------------------------------------------------------------------------
+// Returns false if there was an error
+static bool GeneratePatches(const Options &options, const std::vector<int> &existing)
+{
+	std::signal(SIGINT,Interrupt);
+
+	Progress progress;
+	if (!existing.empty())
+		progress.Read();
+	MissingPatches missing(std::vector<int>(std::lower_bound(existing.begin(),existing.end(),progress.included),existing.end()));
+	int nextPatch = existing.empty() ? 0 : std::max(existing.back()+1,progress.included);
+	if (!existing.empty())
+		printf("Continuing with patch %d\n",nextPatch);
+
+	const int loaderThreads = NumThreads(0,8);
+	size_t memory = (size_t)(options.memory*1024*1024*1024);
+	if (memory==0)
+	{
+		// Leave some for zarr_1 while it is loading, everything else in this program, and other programs
+		const double free = FreeMemory();
+		const double use = free*0.85-(double)SurfaceVolume::ReaderBytes()*loaderThreads-2.0*1024*1024*1024;
+		if (free==0)
+		{
+			fprintf(stderr,"ERROR: unable to find out how much memory is free. Please specify how much to use\n");
+			return false;
+		}
+		memory = use>0 ? (size_t)use : 0;
+	}
+	printf("Using up to %.1fGB of memory for the surface\n",memory/1073741824.0);
+	fflush(stdout);
+
+	SurfaceVolume volume(SURFACE_ZARR,VISITED_ZARR);
+	RunStats stats;
+	const int startLayer = progress.layer;
+	int doneLayer = startLayer;            // sections that were worked on go up to here
+	int remaining = options.numPatches;    // if there is a limit
+	int sections = 0;
+	bool error = false, nothingLeft = true, outOfPatches = false;
+
+	for(int layer = startLayer; layer<NUM_LAYERS && !interrupted && !error && !outOfPatches; )
+	{
+		const Clock::time_point t0 = Clock::now();
+		bool loaded;
+		{
+			// zarr_1.cpp has something to say about nearly every chunk
+			RedirectStdout redirect(ZARR_LOG_FILE,sections>0);
+			loaded = volume.MoveWindow(layer,memory,loaderThreads,interrupted);
+		}
+		if (interrupted)
+			break;
+		if (!loaded)
+		{
+			fprintf(stderr,"ERROR: there isn't enough memory. At least %d layers of %d voxels have to fit, and one takes about %.1fGB here\n",
+			        2*OVERLAP_LAYERS+1,LAYER_SIZE,volume.LoadedEnd()>volume.LoadedStart() ? volume.MemoryBytesPerLayer()/1073741824.0 : 0.0);
+			error = true;
+			break;
+		}
+		const int end = volume.CoreEnd();
+		const bool only = layer==0 && end==NUM_LAYERS, last = end==NUM_LAYERS;
+		sections++;
+
+		stats.loadSeconds += SecondsSince(t0);
+		if (!only)
+			printf("======== Section %d: z = %d to %d ========\n",sections,layer*LAYER_SIZE,std::min(end*LAYER_SIZE,VOL_OFFSET_Z+VOL_SIZE_Z));
+		printf("Loaded surface in %.1fs: %.1f million voxels in %d bricks, using %.0fMB\n",
+		       SecondsSince(t0),volume.SurfaceVoxels()/1e6,volume.NumBricks(),volume.MemoryBytes()/1048576.0);
+		fflush(stdout);
+		if (only && volume.SurfaceVoxels()==0)
+		{
+			fprintf(stderr,"ERROR: no surface was found in %s. Is zarr_1 the right version for it? See %s\n",SURFACE_ZARR,ZARR_LOG_FILE);
+			return false;
+		}
+
+		const Clock::time_point t1 = Clock::now();
+		if (!missing.Mark(volume,Ball(options.distance)))
+			return false;
+		stats.loadSeconds += SecondsSince(t1);
+		if (volume.VisitedVoxels()>0)
+			printf("Visited so far: %.2f%%\n",100.0*volume.VisitedVoxels()/volume.SurfaceVoxels());
+		const size_t before = volume.NewlyVisitedVoxels();
+
+		// This section's share of the patches
+		int share = 0, use = 0;
+		if (options.numPatches>0)
+		{
+			share = last ? remaining : (int)std::ceil((double)remaining*(end-layer)/(NUM_LAYERS-layer));
+			use = std::max(share,std::min(remaining,MIN_SECTION_PATCHES));
+			if (!only)
+				printf("Using up to %d of the %d patches that are left\n",use,remaining);
+		}
+		fflush(stdout);
+
+		SectionResult result;
+		if (volume.SurfaceVoxels()>0)
+			result = GrowSection(volume,options,use,nextPatch,stats);
+		else
+			result.nothingLeft = true;
+		stats.newlyVisited += volume.NewlyVisitedVoxels()-before;
+		remaining -= result.started;
+		error = result.error;
+		nothingLeft = nothingLeft && result.nothingLeft;
+		doneLayer = end;
+
+		// The section is finished if it had its share. Otherwise, such as after a short run that only did part of
+		// the first section, continue with it next time.
+		const bool finished = !error && !interrupted &&
+			(result.nothingLeft || (options.numPatches>0 && result.started>=use && (use==share || remaining>0)));
+		if (options.numPatches>0 && remaining<=0)
+			outOfPatches = true;
+
+		// After an error, there may be patches that were saved but not marked, so they have to be marked next time
+		if (!error)
+		{
+			printf("Saving visited zarr\n");
+			fflush(stdout);
+			const Clock::time_point t2 = Clock::now();
+			bool saved = volume.SaveVisited(NumThreads(0,16));
+			if (saved)
+			{
+				// If this is interrupted, the zarr can include some patches that the count doesn't. That does no harm:
+				// they are marked again next time.
+				missing.Saved(volume);
+				if (missing.Empty())
+					progress.included = nextPatch;
+				if (finished)
+					progress.layer = last ? 0 : end;
+				else
+					progress.layer = layer;
+				saved = progress.Write();
+			}
+			if (!saved)
+			{
+				fprintf(stderr,"ERROR: unable to write %s (disk full?)\n",VISITED_ZARR);
+				error = true;
+			}
+			stats.saveSeconds += SecondsSince(t2);
+			if (!only)
+				printf("Visited %.2f%% of this section%s\n",100.0*volume.VisitedVoxels()/std::max(volume.SurfaceVoxels(),(size_t)1),
+				       result.nothingLeft ? ". There is nothing left to visit in it" : "");
+			fflush(stdout);
+		}
+		layer = end;
+	}
+
+	if (error)
+		fprintf(stderr,"Patches that have been saved are not affected. Fix the problem, then use r to continue.\n");
+	if (sections==0)
+	{
+		if (interrupted)
+			printf("Stopped by Ctrl-C\n");
+		return !error;
+	}
+
+	stats.gpu.Print();
+	printf("Seeds: skipped %d places because the surface around them had mostly been visited, %d because there is nothing but surface\n"
+	       "  around them, and %d because it has no clear direction\n",stats.mostlyVisited,stats.noEdges,stats.unclear);
+	stats.thickness.Report(options.distance);
+
+	const SurfaceVolume::Totals totals = volume.GetTotals(startLayer,doneLayer);
+	const double percent = 100.0/std::max(totals.surface,(size_t)1);
+	if (startLayer>0 || doneLayer<NUM_LAYERS)
+		printf("Between z = %d and %d:\n",startLayer*LAYER_SIZE,std::min(doneLayer*LAYER_SIZE,VOL_OFFSET_Z+VOL_SIZE_Z));
+	printf("Visited %.2f%% of the surface, of which %.2f%% in this run. %.2f%% can still be used for seeds\n",
+	       percent*totals.visited,std::min(percent*stats.newlyVisited,percent*totals.visited),percent*totals.open);
+	if (interrupted)
+		printf("Stopped by Ctrl-C. Use r to continue\n");
+	else if (nothingLeft && !error && startLayer==0 && doneLayer==NUM_LAYERS)
+		printf("There is nothing left to visit\n");
+	if (progress.layer>0)
+		printf("r will continue from z = %d\n",progress.layer*LAYER_SIZE);
+	else if (startLayer>0 && !error)
+		printf("This was the last part of the volume. r will start from the beginning again\n");
+	printf("Kept %d patches, rejected %d. %.1fs, %.2f patches per second. Loading took another %.1fs, and saving the visited zarr %.1fs\n",
+	       stats.kept,stats.rejected,stats.growSeconds,(stats.kept+stats.rejected)/std::max(stats.growSeconds,0.001),stats.loadSeconds,stats.saveSeconds);
+	return !error;
+}
 
 static int Usage(const char *program)
 {
-	fprintf(stderr,"Usage: %s g|r [numPatches] [slots] [spacing]\n",program);
-	fprintf(stderr,"g - start a new run from the seed in parameters.h\n");
-	fprintf(stderr,"r - continue from the existing patches, surface and boundary\n");
-	fprintf(stderr,"numPatches defaults to 100\n");
-	fprintf(stderr,"slots is the number of patches that grow at the same time, %d by default\n",DEFAULT_SLOTS);
-	fprintf(stderr,"spacing is how far apart their seeds must be, %d by default\n",DEFAULT_SPACING);
+	fprintf(stderr,"Usage: %s g|r [numPatches] [slots] [distance] [spacing] [memory]\n",program);
+	fprintf(stderr,"g - start a new run\n");
+	fprintf(stderr,"r - continue the run in the output folder\n");
+	fprintf(stderr,"numPatches - number of patches to try, including those that are rejected. 0 = until there is nothing left to visit. Default 1000\n");
+	fprintf(stderr,"slots      - number of patches that grow at the same time, 1-1024. Default %d\n",DEFAULT_SLOTS);
+	fprintf(stderr,"distance   - surface this close to a patch, in voxels, counts as visited, 1-%g. Default %d\n",Ball::MAX_DISTANCE,DEFAULT_DISTANCE);
+	fprintf(stderr,"spacing    - how far apart the seeds of patches that grow at the same time must be. Default %d\n",DEFAULT_SPACING);
+	fprintf(stderr,"memory     - GB of memory to use for the surface. Default 0 = depends on how much is free\n");
 	return 1;
 }
 
-static bool ParseNumber(const char *text, long lowest, long highest, int &value)
+static bool ParseNumber(const char *text, double lowest, double highest, bool integer, double &value)
 {
 	char *end;
-	const long n = strtol(text,&end,10);
-	if (*text==0 || *end!=0 || n<lowest || n>highest)
-		return false;
-	value = (int)n;
-	return true;
+	value = strtod(text,&end);
+	return *text!=0 && *end==0 && value>=lowest && value<=highest && (!integer || value==std::floor(value));
 }
 
 int main(int argc, char *argv[])
@@ -1077,46 +1264,51 @@ int main(int argc, char *argv[])
 	SetUnhandledExceptionFilter(CrashFilter);
 #endif
 
-	if (argc<2 || argc>5)
+	const std::string mode(argc>1 ? argv[1] : "");
+	if (argc>7 || (mode!="g" && mode!="r"))
 		return Usage(argv[0]);
 
-	const std::string mode(argv[1]);
-	if (mode!="g" && mode!="r")
-		return Usage(argv[0]);
-
-	int numPatches = 100, numSlots = DEFAULT_SLOTS, spacing = DEFAULT_SPACING;
-	if ((argc>=3 && !ParseNumber(argv[2],0,100000000,numPatches)) || (argc>=4 && !ParseNumber(argv[3],1,1024,numSlots)) ||
-	    (argc==5 && !ParseNumber(argv[4],100,100000,spacing)))
-		return Usage(argv[0]);
+	Options options;
+	double v[5] = {(double)options.numPatches,(double)options.slots,options.distance,options.spacing,options.memory};
+	const double lowest[5] = {0,1,1,0,0}, highest[5] = {1e8,1024,Ball::MAX_DISTANCE,1e5,1e5};
+	for(int i = 0; i<argc-2; i++)
+		if (!ParseNumber(argv[i+2],lowest[i],highest[i],i<2,v[i]))
+			return Usage(argv[0]);
+	options.numPatches = (int)v[0];
+	options.slots = (int)v[1];
+	options.distance = (float)v[2];
+	options.spacing = (float)v[3];
+	options.memory = v[4];
 
 	printf("Output dir is %s\n",OUTPUT_DIR);
 	fflush(stdout);
 
-	const int highest = HighestPatchNumber();
+	const std::vector<int> existing = PatchNumbers();
+	std::error_code ec;
 
 	if (mode=="g")
 	{
-		if (highest>=0 || ContainsFiles(SURFACE_DIR "/surface") || ContainsFiles(BOUNDARY_DIR "/surface"))
+		if (!existing.empty() || fs::exists(VISITED_ZARR,ec) || fs::exists(VISITED_COUNT_FILE,ec))
 		{
-			fprintf(stderr,"WARNING: %s already contains patches, surface or boundary data. Nothing has been changed.\n",OUTPUT_DIR);
+			fprintf(stderr,"WARNING: %s already contains patches or a visited zarr. Nothing has been changed.\n",OUTPUT_DIR);
 			fprintf(stderr,"Use r to continue that run, or empty the folder (or change OUTPUT_DIR) to start a new one.\n");
 			return 1;
 		}
 	}
-	else
+	else if (existing.empty())
 	{
-		if (highest<0)
-		{
-			fprintf(stderr,"ERROR: there are no patches in %s to continue from. Use g to start a new run.\n",PATCHES_DIR);
-			return 1;
-		}
-		printf("Continuing after patch %d\n",highest);
+		fprintf(stderr,"ERROR: there are no patches in %s to continue from. Use g to start a new run.\n",PATCHES_DIR);
+		return 1;
 	}
 
-	if (!CreateOutputFolders())
+	fs::create_directories(PATCHES_DIR,ec);
+	if (!fs::is_directory(PATCHES_DIR,ec))
+	{
+		fprintf(stderr,"ERROR: unable to create folder %s\n",PATCHES_DIR);
 		return 1;
+	}
 
-	if (!GeneratePatches(highest+1,numPatches,numSlots,spacing))
+	if (!GeneratePatches(options,existing))
 		return 1;
 
 	printf("Done\n");

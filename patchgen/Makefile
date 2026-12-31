@@ -12,13 +12,13 @@
 
 NVCC = nvcc
 
-# /O2 = optimisation, /W4 = warning level 4, /openmp = OpenMP support
+# /O2 = optimisation, /W4 = warning level 4
 # Debug: /Od = no optimisation, /Z7 = debug info in each .obj, /DEBUG = linker writes a .pdb
 !IFDEF DEBUG
-NVCCFLAGS = -O0 -std=c++17 -arch=native -Xcompiler=/Od -Xcompiler=/Z7 -Xcompiler=/W4 -Xcompiler=/openmp -Xcompiler=/EHsc
+NVCCFLAGS = -O0 -std=c++17 -arch=native -Xcompiler=/Od -Xcompiler=/Z7 -Xcompiler=/W4 -Xcompiler=/EHsc
 LDEBUG    = -Xlinker=/DEBUG
 !ELSE
-NVCCFLAGS = -O3 -std=c++17 -arch=native -Xcompiler=/O2 -Xcompiler=/W4 -Xcompiler=/openmp -Xcompiler=/EHsc
+NVCCFLAGS = -O3 -std=c++17 -arch=native -Xcompiler=/O2 -Xcompiler=/W4 -Xcompiler=/EHsc
 LDEBUG    =
 !ENDIF
 
@@ -30,8 +30,7 @@ INCLUDES = -I$(BLOSC2_DIR)/include
 LIBS = $(BLOSC2_DIR)/lib/blosc2.lib \
        cudart_static.lib
 
-OBJS = patchgen.obj volume_cache.obj calcvectorfield.obj common_types.obj \
-       bigpatch.obj erasepoints.obj zarr_1.obj
+OBJS = patchgen.obj surface_volume.obj calcvectorfield.obj zarr_1.obj
 
 all: patchgen.exe
 
@@ -44,28 +43,22 @@ all: patchgen.exe
 	$(NVCC) $(NVCCFLAGS) $(INCLUDES) -c $< -o $@
 
 patchgen.exe: $(OBJS) patch_engine_cuda.obj
-	$(NVCC) -o patchgen.exe $(OBJS) patch_engine_cuda.obj $(LIBS) -Xcompiler=/openmp $(LDEBUG)
+	$(NVCC) -o patchgen.exe $(OBJS) patch_engine_cuda.obj $(LIBS) $(LDEBUG)
 
 patchgen_cpu.exe: $(OBJS) patch_engine_cpu.obj
-	$(NVCC) -o patchgen_cpu.exe $(OBJS) patch_engine_cpu.obj $(LIBS) -Xcompiler=/openmp $(LDEBUG)
+	$(NVCC) -o patchgen_cpu.exe $(OBJS) patch_engine_cpu.obj $(LIBS) $(LDEBUG)
 
-ENGINE_H = patch_engine_impl.h patch_kernels.h patch_engine.h vf_core.h vf_table.h calcvectorfield.h vec3.h parameters.h zarr_1.h
+ENGINE_H = patch_engine_impl.h patch_kernels.h patch_engine.h vf_core.h vf_table.h calcvectorfield.h parameters.h
 
 patch_engine_cuda.obj: patch_engine_cuda.cu $(ENGINE_H)
 
 patch_engine_cpu.obj: patch_engine_cpu.cpp $(ENGINE_H)
 
-patchgen.obj: patchgen.cpp parameters.h bigpatch.h erasepoints.h patch_engine.h volume_cache.h common_types.h vec3.h
+patchgen.obj: patchgen.cpp surface_volume.h patch_engine.h patch_point.h vec3.h parameters.h
 
-volume_cache.obj: volume_cache.cpp volume_cache.h patch_engine.h parameters.h zarr_1.h
+surface_volume.obj: surface_volume.cpp surface_volume.h patch_engine.h patch_point.h calcvectorfield.h vf_core.h vec3.h parameters.h zarr_1.h
 
-calcvectorfield.obj: calcvectorfield.cpp calcvectorfield.h parameters.h vec3.h zarr_1.h
-
-common_types.obj: common_types.cpp common_types.h vec3.h parameters.h
-
-bigpatch.obj: bigpatch.cpp bigpatch.h common_types.h vec3.h
-
-erasepoints.obj: erasepoints.cpp erasepoints.h bigpatch.h common_types.h vec3.h
+calcvectorfield.obj: calcvectorfield.cpp calcvectorfield.h
 
 zarr_1.obj: zarr_1.cpp zarr_1.h
 

@@ -30,11 +30,8 @@ struct alignas(16) Vec4f
 #define SHEET_CELLS (SHEET_SIZE*SHEET_SIZE)      // cell = x*SHEET_SIZE + y
 
 #define BRICK_SIZE 32                            // the surface volume is sent in bricks of 32x32x32 voxels
-#define BRICK_VOXELS (BRICK_SIZE*BRICK_SIZE*BRICK_SIZE)
-
-// If all voxels are 0 or 255, bricks are packed to 1 bit per voxel, which is much faster. Bit x%8 of byte
-// ((z*32+y)*32+x)/8 is set if the voxel is 255. Otherwise there is 1 byte per voxel.
-#define PACKED_BRICK_BYTES (BRICK_VOXELS/8)
+// with 1 bit per voxel: bit x%8 of byte ((z*32+y)*32+x)/8 is set for surface voxels
+#define BRICK_BYTES (BRICK_SIZE*BRICK_SIZE*BRICK_SIZE/8)
 
 // Number of bricks in each direction. page = (bz*BRICKS_Y + by)*BRICKS_X + bx
 #define BRICKS_X ((VOL_OFFSET_X+VOL_SIZE_X+BRICK_SIZE-1)/BRICK_SIZE)
@@ -58,7 +55,6 @@ struct SlotState
 	int nCand, nNew;         // candidate / accepted points of the current growth step
 	int stress, fault;       // high stress found / voxels missing in the current growth step
 	int attempt;             // marks candidates of the current attempt at a growth step
-	int lastBirth;           // birth value of the points added by the last growth step
 	int x0, y0, x1, y1;      // bounding box of the active cells
 	unsigned int ticks;      // relaxation iterations done
 	unsigned int points;     // number of active points
@@ -71,25 +67,26 @@ struct FinishedSheet
 	SlotState state;
 	const short *birth;      // 0 = no point here, 1 = seed, g+2 = added in growth step g
 	const Vec4f *pos;        // final positions
-	const Vec4f *birthPos;   // positions at the time the points were added (not set for the seed points)
 };
 
 class PatchEngine
 {
 	public:
 		// Throws std::runtime_error if the GPU can't be used or doesn't have enough memory
-		// packed: whether bricks have 1 bit per voxel or 1 byte
-		PatchEngine(int numSlots, int ticksPerRound, bool packed);
+		// maxBricks: the number of bricks that aren't empty, so that no more space than necessary is reserved
+		PatchEngine(int numSlots, int ticksPerRound, int maxBricks);
 		~PatchEngine();
 		PatchEngine(const PatchEngine &) = delete;
 		PatchEngine &operator=(const PatchEngine &) = delete;
+
+		// Tell the engine which bricks are empty (one entry per page), before the first round
+		void SetEmptyBricks(const std::vector<char> &empty);
 
 		// ---- Things to include in the next round ----
 
 		// Start a patch in a free slot, from 5 points: the centre, (0,1), (0,-1), (1,0), (-1,0)
 		void StartSlot(int slot, int tag, const float pos[5][3]);
-		// Send a brick of voxels, in the format given to the constructor; nullptr if it is completely empty.
-		// Returns false if no more fit in this round.
+		// Send the voxels of a brick. Returns false if no more fit in this round.
 		bool SendBrick(int page, const unsigned char *voxels);
 		bool HasBrick(int page) const;
 

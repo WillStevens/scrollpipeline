@@ -19,12 +19,12 @@
 #include "patch_kernels.h"
 #include "calcvectorfield.h"
 
-extern float kernel[5][5][5];   // smoothing kernel, defined in calcvectorfield.cpp
-
 struct PatchEngine::Impl
 {
 	static constexpr int DEPTH = 2;                 // rounds in flight
 	static constexpr int MAX_UPDATES = 65536;
+	static constexpr int MAX_BRICKS_PER_ROUND = 4096;
+	static constexpr int EVICT_BRICKS = 4096;       // number to remove at a time when the pool is full
 	static constexpr int TABLE_LOG2 = 22;           // vector field cache: 4M entries, 100MB
 	static constexpr int MAX_VF_BATCH = 8192;
 	static constexpr int TILES_PER_SHEET = (SHEET_SIZE / pe::TILE_X + 2) * (SHEET_SIZE / pe::TILE_Y + 2);
@@ -35,8 +35,6 @@ struct PatchEngine::Impl
 	Stats stats;
 
 	const int numSlots, ticksPerRound;
-	const size_t brickBytes;
-	const int maxBricksPerRound;
 	int poolBricks = 0;
 
 	// Everything the device reports after a round is in one buffer:
@@ -62,7 +60,7 @@ struct PatchEngine::Impl
 		unsigned char *upload;
 		int *dest;
 		short *birth;            // sheets of finished patches
-		Vec4f *pos, *birthPos;
+		Vec4f *pos;
 		std::vector<Sheet> sheets;
 	};
 	Round rounds[DEPTH];
@@ -93,6 +91,7 @@ struct PatchEngine::Impl
 	std::vector<long long> lastUsed;
 	std::vector<char> neighboursReported;
 	std::vector<int> freeBricks;
+	int evictHand = 0;
 
 	unsigned int vfBatch = 256;
 	unsigned int lastResolved = 0;
@@ -115,10 +114,9 @@ struct PatchEngine::Impl
 
 	Round &NextRound() { return rounds[submitted % DEPTH]; }
 
-	Impl(int numSlots_, int ticksPerRound_, bool packed) : numSlots(numSlots_), ticksPerRound(ticksPerRound_),
-		brickBytes(packed ? PACKED_BRICK_BYTES : BRICK_VOXELS), maxBricksPerRound(packed ? 4096 : 1024)
+	Impl(int numSlots_, int ticksPerRound_, int maxBricks) : numSlots(numSlots_), ticksPerRound(ticksPerRound_)
 	{
-		try { Allocate(); }
+		try { Allocate(maxBricks); }
 		catch (...) { Release(); throw; }
 	}
 	~Impl() { Release(); }
@@ -132,7 +130,7 @@ struct PatchEngine::Impl
 		hostMemory.clear();
 	}
 
-	void Allocate()
+	void Allocate(int maxBricks)
 	{
 		const size_t cells = (size_t)numSlots * SHEET_CELLS;
 
@@ -165,18 +163,19 @@ struct PatchEngine::Impl
 		dTiles = Device<pe::Tile>((size_t)numSlots * TILES_PER_SHEET);
 		dStarts = Device<pe::SeedStart>(numSlots);
 		dUpdates = Device<pe::PageUpdate>(MAX_UPDATES);
-		dUpload = Device<unsigned char>((size_t)maxBricksPerRound * brickBytes);
-		dDest = Device<int>(maxBricksPerRound);
+		dUpload = Device<unsigned char>((size_t)MAX_BRICKS_PER_ROUND * BRICK_BYTES);
+		dDest = Device<int>(MAX_BRICKS_PER_ROUND);
 
-		// Tables for the vector field. They don't depend on the zarr.
+		// Tables for the vector field
 		{
-			VectorFieldCalculator tmp(NULL);
-			static_assert(SORTED_DIST_SIZE == VFC_NSORT, "vf_core.h doesn't match calcvectorfield.h");
+			static_assert(SORTED_DIST_SIZE == VFC_NSORT && sizeof(smoothingKernel) == VFC_NWIN * sizeof(float), "vf_core.h doesn't match calcvectorfield.h");
+			float sorted[SORTED_DIST_SIZE][7];
+			MakeSortedDistances(sorted);
 			const size_t nSorted = VFC_NSORT * 7;
 			float *h = Host<float>(nSorted + VFC_NWIN + 1);
 			float *dv = Device<float>(nSorted + VFC_NWIN + 1);
-			memcpy(h, &tmp.sortedDistances[0][0], nSorted * sizeof(float));
-			memcpy(h + nSorted, &kernel[0][0][0], VFC_NWIN * sizeof(float));
+			memcpy(h, &sorted[0][0], nSorted * sizeof(float));
+			memcpy(h + nSorted, &smoothingKernel[0][0][0], VFC_NWIN * sizeof(float));
 			backend.Upload(dv, h, (nSorted + VFC_NWIN) * sizeof(float));
 			d.sorted = dv;
 			d.kern = dv + nSorted;
@@ -185,16 +184,12 @@ struct PatchEngine::Impl
 		for (int y = 0; y < 3; y++)
 			d.expected[x * 3 + y] = (float)(QUADMESH_SIZE * std::sqrt((double)((x - 1) * (x - 1) + (y - 1) * (y - 1))));
 
-		// A growing patch uses a few hundred bricks. More than that are kept, because other patches will
-		// need them again later. Take no more than half of the memory that is left.
-		d.brickBytes = (int)brickBytes;
-		const bool packed = brickBytes == PACKED_BRICK_BYTES;
-		poolBricks = Backend::MAX_POOL_BRICKS;
-		if (!packed) poolBricks /= 2;
-		while (poolBricks > (packed ? 262144 : 16384) && poolBricks / 2 >= numSlots * 1024) poolBricks /= 2;
-		while (poolBricks > 1024 && (size_t)poolBricks * brickBytes > backend.DeviceBytesFree() / 2) poolBricks /= 2;
-		d.pool = Device<unsigned char>((size_t)poolBricks * brickBytes);
-		backend.Fill(d.pool, 0, brickBytes);                          // brick 0 is the empty brick
+		// The more bricks fit, the fewer have to be sent more than once. Leave some memory for other programs.
+		const size_t fit = (size_t)((double)backend.DeviceBytesFree() * 0.6) / BRICK_BYTES;
+		poolBricks = (int)(std::min)({ fit, (size_t)Backend::MAX_POOL_BRICKS, (size_t)(std::max)(maxBricks, 1023) + 1 }) / 8 * 8;
+		if (poolBricks < 1024) throw std::runtime_error("not enough GPU memory");
+		d.pool = Device<unsigned char>((size_t)poolBricks * BRICK_BYTES);
+		backend.Fill(d.pool, 0, BRICK_BYTES);                         // brick 0 is the empty brick
 		stats.poolBricks = poolBricks;
 
 		offSlots = sizeof(pe::Globals);
@@ -214,11 +209,10 @@ struct PatchEngine::Impl
 			r.tiles = Host<pe::Tile>((size_t)numSlots * TILES_PER_SHEET);
 			r.starts = Host<pe::SeedStart>(numSlots);
 			r.updates = Host<pe::PageUpdate>(MAX_UPDATES);
-			r.upload = Host<unsigned char>((size_t)maxBricksPerRound * brickBytes);
-			r.dest = Host<int>(maxBricksPerRound);
+			r.upload = Host<unsigned char>((size_t)MAX_BRICKS_PER_ROUND * BRICK_BYTES);
+			r.dest = Host<int>(MAX_BRICKS_PER_ROUND);
 			r.birth = Host<short>(cells);
 			r.pos = Host<Vec4f>(cells);
-			r.birthPos = Host<Vec4f>(cells);
 		}
 
 		slots.resize(numSlots);
@@ -240,43 +234,51 @@ struct PatchEngine::Impl
 		else updates[ins.first->second].value = value;
 	}
 
-	// Free the bricks that haven't been used for the longest time
+	// Free some bricks that haven't been used for a long time. Goes round the pool, looking for bricks that
+	// haven't been used for many rounds; if it can't find enough, it settles for fewer rounds.
 	void EvictBricks()
 	{
-		std::vector<int> order;
-		for (int i = 1; i < poolBricks; i++)
-			if (pageOfPool[i] >= 0 && lastUsed[i] < submitted) order.push_back(i);   // not those sent in this round
-		const size_t n = (std::min)(order.size(), (size_t)poolBricks / 8);
-		if (n == 0) return;
-		std::nth_element(order.begin(), order.begin() + (n - 1), order.end(), [&](int a, int b) { return lastUsed[a] < lastUsed[b]; });
-		for (size_t k = 0; k < n; k++)
+		int n = 0;
+		for (int age = 256; age > 0 && n < EVICT_BRICKS; age /= 4)
 		{
-			const int i = order[k];
-			if (lastUsed[i] >= collected - 4) stats.bricksEvictedInUse++;
-			SetPage(pageOfPool[i], pe::PAGE_ABSENT);
-			pageOfPool[i] = -1;
-			freeBricks.push_back(i);
+			for (int k = 1; k < poolBricks && n < EVICT_BRICKS; k++)
+			{
+				if (++evictHand >= poolBricks) evictHand = 1;
+				const int i = evictHand;
+				if (pageOfPool[i] < 0 || lastUsed[i] > submitted - age) continue;   // age is never 0: keep those sent in this round
+				if (lastUsed[i] >= collected - 4) stats.bricksEvictedInUse++;
+				SetPage(pageOfPool[i], pe::PAGE_ABSENT);
+				pageOfPool[i] = -1;
+				freeBricks.push_back(i);
+				n++;
+			}
 		}
 		stats.bricksEvicted += n;
+	}
+
+	void SetEmptyBricks(const std::vector<char> &empty)
+	{
+		int *h = Host<int>(NUM_PAGES);
+		for (int i = 0; i < NUM_PAGES; i++)
+			h[i] = poolIndexOfPage[i] = empty[i] ? 0 : pe::PAGE_ABSENT;
+		backend.Upload(d.page, h, (size_t)NUM_PAGES * sizeof(int));
+		backend.Finish();
+		hostMemory.pop_back();
+		backend.HostFree(h);
 	}
 
 	bool SendBrick(int page, const unsigned char *voxels)
 	{
 		if (poolIndexOfPage[page] >= 0) return true;
-		if (updates.size() + poolBricks / 8 + 1 > (size_t)MAX_UPDATES) return false;
-		if (!voxels)
-		{
-			SetPage(page, 0);
-			return true;
-		}
-		if (numUpload == maxBricksPerRound) return false;
+		if (updates.size() + EVICT_BRICKS + 1 > (size_t)MAX_UPDATES) return false;
+		if (numUpload == MAX_BRICKS_PER_ROUND) return false;
 		if (freeBricks.empty()) EvictBricks();
 		if (freeBricks.empty()) return false;
 
 		const int i = freeBricks.back();
 		freeBricks.pop_back();
 		Round &r = NextRound();
-		memcpy(r.upload + (size_t)numUpload * brickBytes, voxels, brickBytes);
+		memcpy(r.upload + (size_t)numUpload * BRICK_BYTES, voxels, BRICK_BYTES);
 		r.dest[numUpload++] = i;
 		pageOfPool[i] = page;
 		lastUsed[i] = submitted;
@@ -339,16 +341,15 @@ struct PatchEngine::Impl
 			const Sheet &sh = toFetch[k].second;
 			backend.Download(r.birth + to, d.birth + from, SHEET_CELLS * sizeof(short));
 			backend.Download(r.pos + to, d.pos[sh.state.parity] + from, SHEET_CELLS * sizeof(Vec4f));
-			backend.Download(r.birthPos + to, d.candPos + from, SHEET_CELLS * sizeof(Vec4f));
 			r.sheets.push_back(sh);
 		}
 		toFetch.clear();
 
 		if (numUpload > 0)
 		{
-			backend.Upload(dUpload, r.upload, (size_t)numUpload * brickBytes);
+			backend.Upload(dUpload, r.upload, (size_t)numUpload * BRICK_BYTES);
 			backend.Upload(dDest, r.dest, numUpload * sizeof(int));
-			backend.Run(numUpload * (int)(brickBytes / PACKED_BRICK_BYTES), pe::PlaceBricks{ d, reinterpret_cast<const Vec4f *>(dUpload), dDest });
+			backend.Run(numUpload, pe::PlaceBricks{ d, reinterpret_cast<const Vec4f *>(dUpload), dDest });
 		}
 		if (!updates.empty())
 		{
@@ -437,7 +438,6 @@ struct PatchEngine::Impl
 			f.state = r.sheets[i].state;
 			f.birth = r.birth + i * SHEET_CELLS;
 			f.pos = r.pos + i * SHEET_CELLS;
-			f.birthPos = r.birthPos + i * SHEET_CELLS;
 			finished.push_back(f);
 		}
 
@@ -502,8 +502,9 @@ struct PatchEngine::Impl
 	}
 };
 
-PatchEngine::PatchEngine(int numSlots, int ticksPerRound, bool packed) : impl(new Impl(numSlots, ticksPerRound, packed)) {}
+PatchEngine::PatchEngine(int numSlots, int ticksPerRound, int maxBricks) : impl(new Impl(numSlots, ticksPerRound, maxBricks)) {}
 PatchEngine::~PatchEngine() = default;
+void PatchEngine::SetEmptyBricks(const std::vector<char> &empty) { impl->SetEmptyBricks(empty); }
 void PatchEngine::StartSlot(int slot, int tag, const float pos[5][3]) { impl->StartSlot(slot, tag, pos); }
 bool PatchEngine::SendBrick(int page, const unsigned char *voxels) { return impl->SendBrick(page, voxels); }
 bool PatchEngine::HasBrick(int page) const { return impl->poolIndexOfPage[page] >= 0; }

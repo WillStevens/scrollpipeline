@@ -2,7 +2,7 @@
 
 Grows surface patches from a scroll's surface prediction, on an NVIDIA GPU.
 
-Each patch is a small square mesh that starts at a seed point and spreads across the papyrus sheet. The program generates large numbers of overlapping patches that together cover the surface. It doesn't align them: patches can be flipped relative to each other, and some may have strayed onto the wrong sheet. A later alignment stage has to deal with that.
+Each patch is a small square mesh that starts at a seed point and spreads across the papyrus sheet. The program starts patches at random places on the surface that no patch has visited yet, until there is nothing left to visit. It doesn't align them: some patches may be flipped relative to each other, and some may have strayed onto the wrong sheet. A later alignment stage has to deal with that.
 
 ## Building
 
@@ -15,28 +15,29 @@ Requires CUDA (`nvcc`), Microsoft Visual C++ and blosc2.
 
 `nmake patchgen_cpu.exe` builds a very slow version that needs no GPU, for testing only.
 
-Note that this uses a bespoke ZARR reader in zarr_1.cpp and zarr_1.h produced from a code generator.
-A separate subfolder of this repo will contain details about how to generate these files for a given scroll.
-
 ## Usage
 
 ```
-patchgen g|r [numPatches] [slots] [spacing]
+patchgen g|r [numPatches] [slots] [distance] [spacing] [memory]
 ```
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `g` or `r` | | `g` starts a new run from the seed point in `parameters.h`. It refuses to run if the output folder already has data in it. `r` continues an earlier run. |
-| `numPatches` | 100 | Number of patches to try, including those that are rejected |
-| `slots` | 64 | Maximum number of patches growing at the same time |
-| `spacing` | 600 | Minimum distance, in voxels, between the seeds of patches growing at the same time. A smaller value lets more patches grow at once, but they overlap more, so each covers less new surface. |
+| `g` or `r` | | `g` starts a new run. It refuses to run if the output folder already has data in it. `r` continues an earlier run. |
+| `numPatches` | 1000 | Number of patches to try, including those that are rejected. 0 = continue until there is nothing left to visit. |
+| `slots` | 256 | Number of patches growing at the same time |
+| `distance` | 3 | Surface this close to a patch, in voxels, counts as visited |
+| `spacing` | 500 | Minimum distance, in voxels, between the seeds of patches growing at the same time. This avoids growing several patches over the same area. |
+| `memory` | 0 | GB of memory to use for the surface. 0 = depends on how much is free. |
 
-For example, to start a run and then add to it:
+For example, to try 1000 patches and then finish the job:
 
 ```
-patchgen g 10000
-patchgen r 50000
+patchgen g 1000
+patchgen r 0
 ```
+
+Press Ctrl-C once to stop early: the patches that are growing are finished and everything is saved. Use `r` to continue later.
 
 ## Parameters
 
@@ -46,17 +47,10 @@ These are set in `parameters.h`, so rebuild after changing them. If you generate
 
 | Parameter | Meaning |
 |---|---|
-| `SURFACE_ZARR` | Folder of the surface prediction zarr. Surface voxels must be 255. It is fastest if all others are 0. |
+| `SURFACE_ZARR` | Folder of the surface prediction zarr. Voxels must be 255 (surface) or 0. It is read by `zarr_1.cpp`: see below. |
 | `OUTPUT_DIR` | Output folder, created if necessary |
 | `VOL_SIZE_X/Y/Z` | Size of the volume in voxels |
 | `VOL_OFFSET_X/Y/Z` | Offset of the volume, normally 0 |
-
-**First seed**
-
-| Parameter | Meaning |
-|---|---|
-| `SEED_X/Y/Z` | Starting point of the first patch. Must be a surface voxel. |
-| `SEED_AXIS1_X/Y/Z`, `SEED_AXIS2_X/Y/Z` | Directions of the first patch's two axes: unit vectors, at right angles, lying roughly along the surface |
 | `RANDOM_SEED` | Seed for random choices. Runs still aren't exactly repeatable, because the choices also depend on which patches finish first. |
 
 **Patch growth**
@@ -64,7 +58,7 @@ These are set in `parameters.h`, so rebuild after changing them. If you generate
 | Parameter | Current value | Meaning |
 |---|---|---|
 | `QUADMESH_SIZE` | 4 | Distance between neighbouring mesh points, in voxels |
-| `MAX_GROWTH_STEPS` | 125 | Growth steps before a patch is complete. A full patch reaches about 250 voxels from its seed. If you increase this, increase `spacing` too. |
+| `MAX_GROWTH_STEPS` | 125 | Growth steps before a patch is complete. A full patch reaches about 250 voxels from its seed. If you change this, change `spacing` too. |
 | `MIN_PATCH_ITERS` | 45 | Patches that stop before this many growth steps are rejected |
 | `HIGH_STRESS_THRESHHOLD` | 0.05 | A patch stops growing when the mesh is too stretched or squashed at any point. Measured as the average squared error, in voxels, of the distances to its neighbours. |
 
@@ -78,14 +72,30 @@ These are set in `parameters.h`, so rebuild after changing them. If you generate
 | `RELAX_FORCE_THRESHHOLD` | 0.015 | The mesh has settled when no force is larger than this |
 | `MIN_RELAX_ITERATIONS`, `MAX_RELAX_ITERATIONS` | 15, 100 | Limits on the number of iterations between growth steps |
 
-**Choosing new seeds**
+Settings for which seeds are skipped are at the top of `patchgen.cpp`.
 
-| Parameter | Current value | Meaning |
-|---|---|---|
-| `CURRENT_BOUNDARY_ERASE_DISTANCE` | 10 | Existing boundary points this close to a new patch are removed |
-| `NEW_BOUNDARY_ERASE_DISTANCE` | 5 | Points on a new patch's edge this close to the existing surface aren't added to the boundary |
+## Large volumes
 
-Settings for memory use and the interval between saves are at the top of `patchgen.cpp`.
+If the surface doesn't fit into memory, the volume is divided into sections along z. They are done one after the other, from z = 0 upwards.
+
+- The overlap between sections is further than a patch can reach, so patches aren't cut off and overlap across the boundaries as usual. It stays in memory, so nothing is loaded twice.
+- `numPatches` is shared out between the sections according to their thickness. If a section runs out of seeds, the rest goes to the following sections.
+- A section gets at least 20,000 patches if there are that many left. A short trial run therefore only uses the first section, and `r` continues with that section.
+- After Ctrl-C or a crash, `r` continues with the section that was being worked on. After the last section, `r` starts at the beginning again.
+
+The surface takes 12 KB per brick of 32x32x32 voxels that has any surface in it. The number of bricks and the memory used are printed after loading. Coordinates can't be more than 65,535.
+
+## The surface zarr
+
+`zarr_1.cpp` and `zarr_1.h` are generated by another tool, and do all reading of the surface zarr. If you use a zarr with a different format (chunk size, compression, file names or data type), generate them again and rebuild. Nothing else has to change, as long as:
+
+- the functions `ZARROpen_1`, `ZARRReadN_1` and `ZARRClose_1` stay the same
+- `ZARR_1` still has an array `buffers[number][z][y][x]`, which is where the chunk size comes from
+- voxels are still 255 or 0
+
+Chunk sizes that aren't a multiple of 32 work, but take longer to load.
+
+Loading is limited by a lock in blosc2, which only lets one thread decompress at a time. To turn it off, enter `set BLOSC_NOLOCK=1` before running patchgen.
 
 ## How it works
 
@@ -96,26 +106,30 @@ Settings for memory use and the interval between saves are at the top of `patchg
 
 Growth ends when the patch is complete or the stress is too high. A patch is also abandoned early if it hardly grows at all.
 
-**Covering the surface.** Every patch that is kept is added to the surface, and its outermost points to the boundary. New seeds are picked at random from the boundary, so the surface spreads outwards from the first seed. The run ends after `numPatches` patches, or when there are no usable seeds left.
+**Choosing seeds.** Several threads look for seeds. A seed is a random surface voxel that hasn't been visited. The mesh is laid along the surface there, at right angles to the vector field, with its x axis as close as possible to the volume's z axis. Seeds are skipped if more than 60% of the surface around them has been visited, because it isn't worth growing a whole patch for a sliver.
 
-**Running quickly.** All patches grow together in shared GPU jobs, and a finished patch is replaced straight away. Meanwhile, CPU threads load the zarr, update the surface, pick seeds and save the results.
+**Keeping track.** When a patch is kept, all surface within `distance` of its mesh is marked as visited. Patches can still grow over visited surface, which is what makes them overlap. When a patch is rejected, the area around its seed is marked as tried, so that it isn't used again.
+
+**Running quickly.** The surface is kept in memory, so that voxels can be sent to the GPU as soon as they are needed. All patches grow together in shared GPU jobs, and a finished patch is replaced straight away. Meanwhile, CPU threads pick seeds, save patches and mark what they visited.
 
 ## Output
 
 | In `OUTPUT_DIR` | Contents |
 |---|---|
-| `patches/patch_N.bin` | One file per patch. For each point: mesh coordinates `x, y`, then volume position `x, y, z`. |
-| `surface.bp` | All points of all patches, stored by location |
-| `boundary.bp` | Points that can still be used as seeds |
+| `patches/patch_N.bin` | One file per patch. For each point: mesh coordinates `x, y`, then volume position `x, y, z`, all 32-bit floats. |
+| `visited.zarr` | Same shape as the surface zarr, but always in the same format. 255 = visited surface, 128 = tried, or not worth using as a seed, 0 = everything else. |
+| `visited_patches.txt` | Used by `r`. All patches before the first number are included in `visited.zarr`. The second number is where to start, in layers of 192 voxels along z. |
+| `zarr_messages.txt` | Messages from `zarr_1.cpp` while loading the surface. Look here if no surface was found. |
 
 Patch numbers have gaps where patches were rejected.
 
-The surface and boundary are saved in the background about every 20 seconds. After a crash, use `r` to continue from the last completed save. Patches finished since then stay in `patches`, but aren't in the surface, so the same areas may be covered again.
+`visited.zarr` is written at the end of every section. After a crash nothing is lost: `r` reads the patches that aren't in it yet and marks them again.
 
 ## Reading the statistics
 
 At the end of a run:
 
-- **Patches growing on average** well below `slots` means there aren't enough seeds far enough apart. More slots won't help.
-- **Surface: new chunks** shows how much surface was covered. Use it as well as patches per second when comparing settings.
-- **Patches waiting for voxels** should be a few percent. If it's high, loading the zarr is the bottleneck.
+- **Patches growing on average** should be close to `slots`. If not, there aren't enough seeds far enough apart.
+- **Bricks evicted** should be small compared with bricks sent. If not, the surface doesn't fit in GPU memory and parts of it are sent repeatedly.
+- **Thickness** shows whether `distance` is big enough. If the surface is thicker than that, what is left over at its sides is used for more patches that aren't needed.
+- **Visited** is the part of the surface covered by patches.
