@@ -1,0 +1,38 @@
+INITIAL PROMPT:
+
+I have a space separated file where each row is of the form
+
+<patch 1> <radius 1> <patch 2> a b c d e f
+
+The line describes how patch 1 needs to be transformed to align with patch 2 : a b c d e f is an affince transform that aligns patch 2 with patch 1.
+
+Note that each patch has an orientation, so the rotation part is just as important as the translation.
+
+The first line in the file is the first patch in the collection, and for this row <patch 2> = -1 and the transformation is just the identity.
+
+Given that each patch might have many neighbours, the whole file describes an interconnected system of patches, and the alignments might not all be self consistent.
+
+If we regard each relationship between patches as a spring that connects the patches and keeps them in alignment, then inconsistent alignments cause stress.
+
+I would like you to write a C++ program that positions and orients the patches so as to minimise the stress.
+
+The output should be a text file where each row is the 2D coordinate and orientation of each patch:
+
+<patch number> x y orientation
+
+
+Input:
+
+2 42 -1 1 0 0 0 1 0 
+234 44 2 -0.990592 0.136846 -58.2363 -0.136846 -0.990592 -3.2448 
+305 37 234 -0.662357 -0.749189 48.4915 0.749189 -0.662357 39.7552 
+
+Output:
+
+2 12.4872 -1.51246 -2.08183e-16
+234 -48.3051 -5.0301 -3.00432
+305 -92.0024 -52.0378 -0.70956
+
+Another thing that should be taken into account: there is a separate CSV file that contains <patch number>,vx,vy,vz. Where vx,vy,vz are 3D volume coordinates of the centre of each patch.
+The patches come from a 3D volume, where they represent surfaces. It is impossible for a patch to be closer together in 2D space than it is in 3D spaces, so this should be taken account of when working out the positions.
+The program needs to minimise the stress and also make sure these impossible placings don't occur.
