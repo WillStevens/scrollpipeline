@@ -39,7 +39,7 @@ build() {
 	local dir=$1 prog=$2
 	shift 2
 	echo "== $dir/$prog"
-	(cd "$dir" && g++ -std=c++17 "$@" "$prog.cpp" -o "$prog")
+	(cd "$dir" && g++ -std=c++17 "$prog.cpp" -o "$prog" "$@")
 }
 
 # AVX code from GCC can crash on Windows (GCC bug 54412), and -march=native
@@ -57,6 +57,7 @@ build layout      patch_layout    -O3 -fopenmp
 build patch_rel   patch_rel       -O2 -pthread
 build sample      sample_patches  -O2 -pthread
 build surfacegen  surfacegen      -O2
+build utility     bin2tifxyz      -O2 -ltiff
 
 # --------------------------------------------------------- patchgen (nmake)
 
